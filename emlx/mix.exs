@@ -10,12 +10,17 @@ defmodule EMLX.MixProject do
   @macos_deployment_target_latest "26.2"
   @macos_deployment_target_compat "14.0"
   @macos_deployment_targets [@macos_deployment_target_compat, @macos_deployment_target_latest]
+  @supported_targets [
+    "x86_64-apple-darwin",
+    "arm64-apple-darwin",
+    "x86_64-linux-gnu",
+    "aarch64-linux-gnu",
+    "riscv64-linux-gnu"
+  ]
 
   require Logger
 
   def project do
-    libmlx_config = libmlx_config()
-
     [
       app: @app,
       version: @version,
@@ -25,9 +30,12 @@ defmodule EMLX.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       docs: docs(),
-      # elixir_make — a function ref so Fine.include_dir/0 (needs the :fine
-      # dep compiled) isn't called while this project/0 map is being built.
+      # elixir_make -- a function ref so Fine.include_dir/0 (needs the :fine
+      # dep compiled) isn't called while this project/0 map is being built, and
+      # so Application config loaded after project/0 is observed.
       make_env: fn ->
+        libmlx_config = libmlx_config()
+
         %{
           "MLX_DIR" => libmlx_config.dir,
           "MLX_VERSION" => libmlx_config.version,
@@ -46,13 +54,14 @@ defmodule EMLX.MixProject do
           "EMLX_CACHE_DIR" => libmlx_config.cache_dir,
           "EMLX_VERSION" => @version,
           "LIBMLX_ENABLE_DEBUG" => to_string(libmlx_config.features.debug?),
+          "LIBMLX_ENABLE_JIT" => to_string(libmlx_config.features.jit?),
           "FINE_INCLUDE_DIR" => Fine.include_dir(),
           "MACOSX_DEPLOYMENT_TARGET" => libmlx_config.macos_deployment_target
         }
       end,
 
       # Compilers
-      compilers: compilers(libmlx_config),
+      compilers: compilers(),
       aliases: aliases(),
       package: package()
     ]
@@ -98,14 +107,20 @@ defmodule EMLX.MixProject do
     ]
   end
 
-  defp compilers(libmlx_config) do
+  defp compilers do
     compilers = [:elixir_make] ++ Mix.compilers()
 
-    unless libmlx_config.features.build? do
-      [:mlx] ++ compilers
-    else
+    if build_from_source?() do
       compilers
+    else
+      [:mlx] ++ compilers
     end
+  end
+
+  defp build_from_source? do
+    resolve_boolean_option("LIBMLX_BUILD", :build, false) or
+      (not Enum.member?(@supported_targets, current_target!()) and
+         is_nil(resolve_string_option("MLX_ARCHIVE_PATH", :archive_path)))
   end
 
   defp current_target_from_env do
@@ -209,61 +224,52 @@ defmodule EMLX.MixProject do
     end
   end
 
-  @supported_targets [
-    "x86_64-apple-darwin",
-    "arm64-apple-darwin",
-    "x86_64-linux-gnu",
-    "aarch64-linux-gnu",
-    "riscv64-linux-gnu"
-  ]
-  defp libmlx_config do
-    version = System.get_env("LIBMLX_VERSION", @mlx_version)
+  @doc false
+  def libmlx_config do
+    version = resolve_string_option("LIBMLX_VERSION", :libmlx_version, @mlx_version)
+    current_target = current_target!()
+    darwin? = darwin_target?(current_target)
+    custom_archive_path = resolve_string_option("MLX_ARCHIVE_PATH", :archive_path)
 
     features = %{
-      jit?: to_boolean(System.get_env("LIBMLX_ENABLE_JIT")),
-      debug?: to_boolean(System.get_env("LIBMLX_ENABLE_DEBUG")),
-      build?: to_boolean(System.get_env("LIBMLX_BUILD"))
+      jit?: resolve_boolean_option("LIBMLX_ENABLE_JIT", :jit, darwin?),
+      debug?: resolve_boolean_option("LIBMLX_ENABLE_DEBUG", :debug, false),
+      build?: resolve_boolean_option("LIBMLX_BUILD", :build, false)
     }
-
-    current_target = current_target!()
-
-    macos_deployment_target =
-      unless features.build? do
-        resolve_macos_deployment_target(current_target)
-      end
-
-    # Deployment target is a Darwin archive-name segment (mlx-build), not a
-    # sorted feature flag — keep it ahead of `-debug`/`-jit`.
-    variant = to_variant(features, macos_deployment_target)
-
-    cache_dir =
-      if dir = System.get_env("LIBMLX_CACHE") do
-        Path.expand(dir)
-      else
-        :filename.basedir(:user_cache, "libmlx")
-      end
-
-    libmlx_archive =
-      Path.join(
-        cache_dir,
-        "libmlx-#{version}-#{current_target}#{variant}.tar.gz"
-      )
-
-    libmlx_archive = System.get_env("MLX_ARCHIVE_PATH", libmlx_archive)
 
     features =
       if not Enum.member?(@supported_targets, current_target) and
-           is_nil(System.get_env("MLX_ARCHIVE_PATH")) do
+           is_nil(custom_archive_path) do
         Logger.warning("""
         Current target #{current_target} is not officially supported by EMLX, will fallback to building from source.
 
-        A prebuilt libmlx archive for this target can be specified by setting the environment variable MLX_ARCHIVE_PATH to the path of the archive.
+        A prebuilt libmlx archive for this target can be specified by setting MLX_ARCHIVE_PATH or config :emlx, archive_path: "/path/to/archive.tar.gz".
         """)
 
         %{features | build?: true}
       else
         features
       end
+
+    macos_deployment_target =
+      resolve_macos_deployment_target(current_target, features.build?)
+
+    # Deployment target is a Darwin archive-name segment (mlx-build), not a
+    # sorted feature flag -- keep it ahead of `-debug`/`-jit`.
+    variant = to_variant(features, macos_deployment_target)
+
+    cache_dir =
+      case resolve_string_option("LIBMLX_CACHE", :cache_dir) do
+        nil -> :filename.basedir(:user_cache, "libmlx")
+        dir -> Path.expand(dir)
+      end
+
+    libmlx_archive =
+      custom_archive_path ||
+        Path.join(
+          cache_dir,
+          "libmlx-#{version}-#{current_target}#{variant}.tar.gz"
+        )
 
     %{
       target: current_target,
@@ -275,6 +281,50 @@ defmodule EMLX.MixProject do
       macos_deployment_target: macos_deployment_target,
       cache_dir: cache_dir
     }
+  end
+
+  defp darwin_target?(target), do: String.contains?(target, "apple-darwin")
+
+  defp resolve_boolean_option(env_var, config_key, default) do
+    case System.get_env(env_var) do
+      val when val in [nil, ""] ->
+        case Application.get_env(@app, config_key) do
+          nil ->
+            default
+
+          val when is_boolean(val) ->
+            val
+
+          other ->
+            Mix.raise(
+              "Invalid config :emlx, #{inspect(config_key)}: #{inspect(other)}. Expected a boolean."
+            )
+        end
+
+      val ->
+        to_boolean(val)
+    end
+  end
+
+  defp resolve_string_option(env_var, config_key, default \\ nil) do
+    case System.get_env(env_var) do
+      val when val in [nil, ""] ->
+        case Application.get_env(@app, config_key) do
+          val when val in [nil, ""] ->
+            default
+
+          val when is_binary(val) ->
+            val
+
+          other ->
+            Mix.raise(
+              "Invalid config :emlx, #{inspect(config_key)}: #{inspect(other)}. Expected a string."
+            )
+        end
+
+      val ->
+        val
+    end
   end
 
   defp to_boolean(nil), do: false
@@ -302,18 +352,48 @@ defmodule EMLX.MixProject do
     end
   end
 
-  defp resolve_macos_deployment_target(target) do
-    if String.contains?(target, "apple-darwin") do
-      selected = selected_macos_deployment_target()
-      assert_macos_deployment_target_compatible!(selected)
+  defp resolve_macos_deployment_target(target, build?) do
+    if darwin_target?(target) do
+      selected =
+        if build? do
+          selected_source_macos_deployment_target()
+        else
+          selected_macos_deployment_target()
+        end
+
+      if selected do
+        assert_macos_deployment_target_compatible!(selected, build?)
+      end
+
       selected
     end
   end
 
-  defp selected_macos_deployment_target do
-    case System.get_env("LIBMLX_DEPLOYMENT_TARGET") do
+  defp selected_source_macos_deployment_target do
+    case resolve_string_option("LIBMLX_DEPLOYMENT_TARGET", :deployment_target) do
       nil ->
-        if to_boolean(System.get_env("LIBMLX_MACOS_COMPAT")) do
+        if resolve_boolean_option("LIBMLX_MACOS_COMPAT", :macos_compat, false) do
+          @macos_deployment_target_compat
+        end
+
+      target ->
+        if Regex.match?(~r/^\d+(?:\.\d+){1,2}$/, target) do
+          target
+        else
+          Mix.raise("""
+          Invalid LIBMLX_DEPLOYMENT_TARGET / config :emlx, :deployment_target value: #{inspect(target)}.
+
+          Expected a dotted macOS version such as #{@macos_deployment_target_compat} or \
+          #{@macos_deployment_target_latest}.
+          """)
+        end
+    end
+  end
+
+  defp selected_macos_deployment_target do
+    case resolve_string_option("LIBMLX_DEPLOYMENT_TARGET", :deployment_target) do
+      nil ->
+        if resolve_boolean_option("LIBMLX_MACOS_COMPAT", :macos_compat, false) do
           @macos_deployment_target_compat
         else
           @macos_deployment_target_latest
@@ -324,19 +404,20 @@ defmodule EMLX.MixProject do
 
       other ->
         Mix.raise("""
-        Invalid LIBMLX_DEPLOYMENT_TARGET=#{inspect(other)}.
+        Invalid LIBMLX_DEPLOYMENT_TARGET / config :emlx, :deployment_target value: #{inspect(other)}.
 
         Supported values: #{Enum.join(@macos_deployment_targets, ", ")}.
 
         Use #{@macos_deployment_target_latest} (default) for the full macOS feature set \
         including AOT NAX kernels, or #{@macos_deployment_target_compat} / \
-        LIBMLX_MACOS_COMPAT=true for the reduced-featureset build that runs on macOS 14+.
+        LIBMLX_MACOS_COMPAT=true (config :emlx, macos_compat: true) for the reduced-featureset \
+        build that runs on macOS 14+.
         """)
     end
   end
 
-  defp assert_macos_deployment_target_compatible!(deployment_target) do
-    # Cross-compiling via TARGET_* — host sw_vers is not the runtime OS.
+  defp assert_macos_deployment_target_compatible!(deployment_target, build?) do
+    # Cross-compiling via TARGET_* -- host sw_vers is not the runtime OS.
     if current_target_from_env() do
       :ok
     else
@@ -348,20 +429,36 @@ defmodule EMLX.MixProject do
           min_version = parse_dotted_version!(deployment_target)
 
           if version_lt?(host_version, min_version) do
-            Mix.raise("""
-            Precompiled libmlx for macOS deployment target #{deployment_target} cannot run \
-            on this host (macOS #{format_dotted_version(host_version)}).
+            if build? do
+              Mix.raise("""
+              Source-built libmlx for macOS deployment target #{deployment_target} cannot run \
+              on this host (macOS #{format_dotted_version(host_version)}).
 
-            This is the failure mode behind https://github.com/elixir-nx/emlx/issues/127 \
-            (VM crash: mutex lock failed).
+              Unset LIBMLX_DEPLOYMENT_TARGET (or config :emlx, :deployment_target) to target \
+              the host macOS version, or set LIBMLX_MACOS_COMPAT=true / \
+              config :emlx, macos_compat: true / \
+              LIBMLX_DEPLOYMENT_TARGET=#{@macos_deployment_target_compat}.
+              """)
+            else
+              Mix.raise("""
+              Precompiled libmlx for macOS deployment target #{deployment_target} cannot run \
+              on this host (macOS #{format_dotted_version(host_version)}).
 
-            For macOS 15 and other hosts older than #{@macos_deployment_target_latest}, use \
-            the reduced-featureset archive:
+              This is the failure mode behind https://github.com/elixir-nx/emlx/issues/127 \
+              (VM crash: mutex lock failed).
 
-                export LIBMLX_MACOS_COMPAT=true
+              For macOS 15 and other hosts older than #{@macos_deployment_target_latest}, use \
+              the reduced-featureset archive:
 
-            or set LIBMLX_DEPLOYMENT_TARGET=#{@macos_deployment_target_compat} explicitly.
-            """)
+                  export LIBMLX_MACOS_COMPAT=true
+
+              or in config/config.exs:
+
+                  config :emlx, macos_compat: true
+
+              or set LIBMLX_DEPLOYMENT_TARGET=#{@macos_deployment_target_compat} explicitly.
+              """)
+            end
           else
             :ok
           end
@@ -404,15 +501,19 @@ defmodule EMLX.MixProject do
   defp download_and_unarchive(args) do
     libmlx_config = libmlx_config()
 
-    if "--force" in args do
-      File.rm_rf(libmlx_config.dir)
-      File.rm_rf(libmlx_config.cache_dir)
-    end
-
-    if File.dir?(libmlx_config.dir) do
+    if libmlx_config.features.build? do
       {:ok, []}
     else
-      download_and_unarchive(libmlx_config.cache_dir, libmlx_config)
+      if "--force" in args do
+        File.rm_rf(libmlx_config.dir)
+        File.rm_rf(libmlx_config.cache_dir)
+      end
+
+      if File.dir?(libmlx_config.dir) do
+        {:ok, []}
+      else
+        download_and_unarchive(libmlx_config.cache_dir, libmlx_config)
+      end
     end
   end
 
