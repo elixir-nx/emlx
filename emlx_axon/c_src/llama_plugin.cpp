@@ -265,31 +265,13 @@ bool validate_dense_layer(const mlx::core::array &hidden, const LayerParams &lay
   return true;
 }
 
-mlx::core::array build_prefill_mask(const mlx::core::array &q, int T_new, int valid_len,
-                                     mlx::core::StreamOrDevice stream) {
-  auto mask_dtype = q.dtype();
-  auto zero_val = mlx::core::zeros({}, mask_dtype, stream);
-  auto neginf_val = mlx::core::full({}, -std::numeric_limits<float>::infinity(), mask_dtype, stream);
-  int kv_offset = valid_len - T_new;
-  auto row = mlx::core::reshape(
-      mlx::core::arange(T_new, mlx::core::int32, stream), {1, 1, T_new, 1}, stream);
-  auto col = mlx::core::reshape(
-      mlx::core::arange(valid_len, mlx::core::int32, stream), {1, 1, 1, valid_len}, stream);
-  auto causal_bool = mlx::core::less_equal(
-      col, mlx::core::add(row, mlx::core::full({}, kv_offset, mlx::core::int32, stream), stream), stream);
-  return mlx::core::where(causal_bool, zero_val, neginf_val, stream);
-}
-
 mlx::core::array sdpa(const mlx::core::array &q_rope, const mlx::core::array &k_valid,
                        const mlx::core::array &v_valid, float scale, int T_new,
-                       int valid_len, mlx::core::StreamOrDevice stream) {
-  return (T_new == 1)
-             ? mlx::core::fast::scaled_dot_product_attention(
-                   q_rope, k_valid, v_valid, scale, "", std::nullopt, std::nullopt, /*force_fused=*/false, stream)
-             : mlx::core::fast::scaled_dot_product_attention(
-                   q_rope, k_valid, v_valid, scale, "array",
-                   build_prefill_mask(q_rope, T_new, valid_len, stream), std::nullopt,
-                   /*force_fused=*/false, stream);
+                       mlx::core::StreamOrDevice stream) {
+  const char *mask_mode = (T_new == 1) ? "" : "causal";
+  return mlx::core::fast::scaled_dot_product_attention(
+      q_rope, k_valid, v_valid, scale, mask_mode, std::nullopt, std::nullopt,
+      /*force_fused=*/false, stream);
 }
 
 mlx::core::array layer_dense_impl(const mlx::core::array &hidden, const LayerParams &layer,
@@ -332,7 +314,7 @@ mlx::core::array layer_dense_impl(const mlx::core::array &hidden, const LayerPar
   auto k_valid = mlx::core::slice(k_upd, to_shape({0, 0, 0, 0}), to_shape({B, N_kv, valid_len, D}), stream);
   auto v_valid = mlx::core::slice(v_upd, to_shape({0, 0, 0, 0}), to_shape({B, N_kv, valid_len, D}), stream);
 
-  auto attn_out_bn = sdpa(q_rope, k_valid, v_valid, scale, T_new, valid_len, stream);
+  auto attn_out_bn = sdpa(q_rope, k_valid, v_valid, scale, T_new, stream);
   auto attn_out_bthd = mlx::core::transpose(attn_out_bn, {0, 2, 1, 3}, stream);
   auto attn_out = mlx::core::reshape(attn_out_bthd, {B, T_new, attn_width}, stream);
   auto attn_projected = linear_in_out(attn_out, *layer.o_proj, stream);

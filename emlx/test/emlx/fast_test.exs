@@ -390,6 +390,402 @@ defmodule EMLX.FastTest do
         atol: 1.0e-5
       )
     end
+
+    test "full prefill (offset=0) matches explicit causal mask across dtypes and GQA" do
+      for type <- [:bf16, :f16, :f32] do
+        {b, n_q, n_kv, t_q, t_max, d} = {1, 8, 2, 16, 32, 64}
+        scale = 1.0 / :math.sqrt(d)
+
+        q =
+          Nx.sin(Nx.iota({b, n_q, t_q, d}, type: :f32) |> Nx.multiply(0.11))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_k =
+          Nx.cos(Nx.iota({b, n_kv, t_q, d}, type: :f32) |> Nx.multiply(0.07))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_v =
+          Nx.sin(Nx.iota({b, n_kv, t_q, d}, type: :f32) |> Nx.multiply(0.13))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        k_cache = Nx.broadcast(Nx.tensor(0.0, type: type), {b, n_kv, t_max, d}) |> gpu()
+        v_cache = Nx.broadcast(Nx.tensor(0.0, type: type), {b, n_kv, t_max, d}) |> gpu()
+
+        {attn_ref, k_upd_ref, v_upd_ref} =
+          EMLX.kv_cache_sdpa_update(
+            EMLX.Backend.from_nx(q),
+            EMLX.Backend.from_nx(new_k),
+            EMLX.Backend.from_nx(new_v),
+            EMLX.Backend.from_nx(k_cache),
+            EMLX.Backend.from_nx(v_cache),
+            0,
+            scale
+          )
+
+        attn = EMLX.Backend.to_nx(attn_ref)
+        k_upd = EMLX.Backend.to_nx(k_upd_ref)
+        v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+        assert Nx.shape(attn) == {b, n_q, t_q, d}
+        assert Nx.type(attn) == Nx.type(q)
+
+        k_valid = Nx.slice_along_axis(k_upd, 0, t_q, axis: 2)
+        v_valid = Nx.slice_along_axis(v_upd, 0, t_q, axis: 2)
+        mask = explicit_causal_mask(t_q, t_q, type)
+        expected = Fast.scaled_dot_product_attention(q, k_valid, v_valid, scale, mask)
+
+        tol = if type == :f32, do: 1.0e-5, else: 1.0e-3
+
+        assert_all_close(
+          attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          atol: tol,
+          rtol: tol
+        )
+      end
+    end
+
+    test "chunked prefill (offset>0) matches explicit causal mask across dtypes and GQA" do
+      cases = [
+        {:bf16, 1, 8, 2, 128, 384, 512, 64},
+        {:f16, 1, 8, 2, 128, 384, 512, 64},
+        {:f32, 2, 4, 2, 17, 29, 64, 32}
+      ]
+
+      for {type, b, n_q, n_kv, t_q, offset, t_max, d} <- cases do
+        valid_len = offset + t_q
+        scale = 1.0 / :math.sqrt(d)
+
+        q =
+          Nx.sin(Nx.iota({b, n_q, t_q, d}, type: :f32) |> Nx.multiply(0.05))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_k =
+          Nx.cos(Nx.iota({b, n_kv, t_q, d}, type: :f32) |> Nx.multiply(0.09))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_v =
+          Nx.sin(Nx.iota({b, n_kv, t_q, d}, type: :f32) |> Nx.multiply(0.03))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        k_cache =
+          Nx.cos(Nx.iota({b, n_kv, t_max, d}, type: :f32) |> Nx.multiply(0.02))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        v_cache =
+          Nx.sin(Nx.iota({b, n_kv, t_max, d}, type: :f32) |> Nx.multiply(0.04))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        {attn_ref, k_upd_ref, v_upd_ref} =
+          EMLX.kv_cache_sdpa_update(
+            EMLX.Backend.from_nx(q),
+            EMLX.Backend.from_nx(new_k),
+            EMLX.Backend.from_nx(new_v),
+            EMLX.Backend.from_nx(k_cache),
+            EMLX.Backend.from_nx(v_cache),
+            offset,
+            scale
+          )
+
+        attn = EMLX.Backend.to_nx(attn_ref)
+        k_upd = EMLX.Backend.to_nx(k_upd_ref)
+        v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+        assert Nx.shape(attn) == {b, n_q, t_q, d}
+        assert Nx.type(attn) == Nx.type(q)
+
+        k_valid = Nx.slice_along_axis(k_upd, 0, valid_len, axis: 2)
+        v_valid = Nx.slice_along_axis(v_upd, 0, valid_len, axis: 2)
+        mask = explicit_causal_mask(t_q, valid_len, type)
+        expected = Fast.scaled_dot_product_attention(q, k_valid, v_valid, scale, mask)
+
+        tol = if type == :f32, do: 1.0e-5, else: 1.0e-3
+
+        assert_all_close(
+          attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          atol: tol,
+          rtol: tol
+        )
+      end
+    end
+
+    test "decode (T_q=1) after chunked prefill matches explicit attention reference" do
+      {b, n_q, n_kv, offset, t_max, d} = {1, 8, 2, 16, 32, 64}
+      valid_len = offset + 1
+      scale = 1.0 / :math.sqrt(d)
+
+      q =
+        Nx.sin(Nx.iota({b, n_q, 1, d}, type: :f32) |> Nx.multiply(0.17))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      new_k =
+        Nx.cos(Nx.iota({b, n_kv, 1, d}, type: :f32) |> Nx.multiply(0.19))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      new_v =
+        Nx.sin(Nx.iota({b, n_kv, 1, d}, type: :f32) |> Nx.multiply(0.23))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      k_cache =
+        Nx.cos(Nx.iota({b, n_kv, t_max, d}, type: :f32) |> Nx.multiply(0.03))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      v_cache =
+        Nx.sin(Nx.iota({b, n_kv, t_max, d}, type: :f32) |> Nx.multiply(0.05))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        EMLX.kv_cache_sdpa_update(
+          EMLX.Backend.from_nx(q),
+          EMLX.Backend.from_nx(new_k),
+          EMLX.Backend.from_nx(new_v),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          offset,
+          scale
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      k_valid = Nx.slice_along_axis(k_upd, 0, valid_len, axis: 2)
+      v_valid = Nx.slice_along_axis(v_upd, 0, valid_len, axis: 2)
+      expected = Fast.scaled_dot_product_attention(q, k_valid, v_valid, scale)
+
+      assert_all_close(
+        attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        atol: 1.0e-3,
+        rtol: 1.0e-3
+      )
+    end
+  end
+
+  describe "EMLX.kv_cache_attention/7" do
+    test "full prefill (offset=0) matches explicit causal mask across dtypes and GQA" do
+      for type <- [:bf16, :f16, :f32] do
+        {b, t_q, n_q, n_kv, t_max, d} = {1, 16, 8, 2, 32, 64}
+        scale = 1.0 / :math.sqrt(d)
+
+        q =
+          Nx.sin(Nx.iota({b, t_q, n_q, d}, type: :f32) |> Nx.multiply(0.11))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_k =
+          Nx.cos(Nx.iota({b, t_q, n_kv, d}, type: :f32) |> Nx.multiply(0.07))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_v =
+          Nx.sin(Nx.iota({b, t_q, n_kv, d}, type: :f32) |> Nx.multiply(0.13))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        k_cache = Nx.broadcast(Nx.tensor(0.0, type: type), {b, t_max, n_kv, d}) |> gpu()
+        v_cache = Nx.broadcast(Nx.tensor(0.0, type: type), {b, t_max, n_kv, d}) |> gpu()
+
+        {attn_ref, k_upd_ref, v_upd_ref} =
+          EMLX.kv_cache_attention(
+            EMLX.Backend.from_nx(q),
+            EMLX.Backend.from_nx(new_k),
+            EMLX.Backend.from_nx(new_v),
+            EMLX.Backend.from_nx(k_cache),
+            EMLX.Backend.from_nx(v_cache),
+            0,
+            scale
+          )
+
+        attn = EMLX.Backend.to_nx(attn_ref)
+        k_upd = EMLX.Backend.to_nx(k_upd_ref)
+        v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+        assert Nx.shape(attn) == {b, t_q, n_q, d}
+        assert Nx.type(attn) == Nx.type(q)
+
+        q_t = Nx.transpose(q, axes: [0, 2, 1, 3])
+
+        k_valid_t =
+          k_upd |> Nx.slice_along_axis(0, t_q, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        v_valid_t =
+          v_upd |> Nx.slice_along_axis(0, t_q, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        mask = explicit_causal_mask(t_q, t_q, type)
+
+        expected =
+          Fast.scaled_dot_product_attention(q_t, k_valid_t, v_valid_t, scale, mask)
+          |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        tol = if type == :f32, do: 1.0e-5, else: 1.0e-3
+
+        assert_all_close(
+          attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          atol: tol,
+          rtol: tol
+        )
+      end
+    end
+
+    test "chunked prefill (offset>0) matches explicit causal mask across dtypes and GQA" do
+      cases = [
+        {:bf16, 1, 128, 8, 2, 384, 512, 64},
+        {:f16, 1, 128, 8, 2, 384, 512, 64},
+        {:f32, 2, 17, 4, 2, 29, 64, 32}
+      ]
+
+      for {type, b, t_q, n_q, n_kv, offset, t_max, d} <- cases do
+        valid_len = offset + t_q
+        scale = 1.0 / :math.sqrt(d)
+
+        q =
+          Nx.sin(Nx.iota({b, t_q, n_q, d}, type: :f32) |> Nx.multiply(0.05))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_k =
+          Nx.cos(Nx.iota({b, t_q, n_kv, d}, type: :f32) |> Nx.multiply(0.09))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        new_v =
+          Nx.sin(Nx.iota({b, t_q, n_kv, d}, type: :f32) |> Nx.multiply(0.03))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        k_cache =
+          Nx.cos(Nx.iota({b, t_max, n_kv, d}, type: :f32) |> Nx.multiply(0.02))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        v_cache =
+          Nx.sin(Nx.iota({b, t_max, n_kv, d}, type: :f32) |> Nx.multiply(0.04))
+          |> Nx.as_type(type)
+          |> gpu()
+
+        {attn_ref, k_upd_ref, v_upd_ref} =
+          EMLX.kv_cache_attention(
+            EMLX.Backend.from_nx(q),
+            EMLX.Backend.from_nx(new_k),
+            EMLX.Backend.from_nx(new_v),
+            EMLX.Backend.from_nx(k_cache),
+            EMLX.Backend.from_nx(v_cache),
+            offset,
+            scale
+          )
+
+        attn = EMLX.Backend.to_nx(attn_ref)
+        k_upd = EMLX.Backend.to_nx(k_upd_ref)
+        v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+        assert Nx.shape(attn) == {b, t_q, n_q, d}
+        assert Nx.type(attn) == Nx.type(q)
+
+        q_t = Nx.transpose(q, axes: [0, 2, 1, 3])
+
+        k_valid_t =
+          k_upd |> Nx.slice_along_axis(0, valid_len, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        v_valid_t =
+          v_upd |> Nx.slice_along_axis(0, valid_len, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        mask = explicit_causal_mask(t_q, valid_len, type)
+
+        expected =
+          Fast.scaled_dot_product_attention(q_t, k_valid_t, v_valid_t, scale, mask)
+          |> Nx.transpose(axes: [0, 2, 1, 3])
+
+        tol = if type == :f32, do: 1.0e-5, else: 1.0e-3
+
+        assert_all_close(
+          attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+          atol: tol,
+          rtol: tol
+        )
+      end
+    end
+
+    test "decode (T_q=1) matches explicit attention reference" do
+      {b, n_q, n_kv, offset, t_max, d} = {1, 8, 2, 16, 32, 64}
+      valid_len = offset + 1
+      scale = 1.0 / :math.sqrt(d)
+
+      q =
+        Nx.sin(Nx.iota({b, 1, n_q, d}, type: :f32) |> Nx.multiply(0.17))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      new_k =
+        Nx.cos(Nx.iota({b, 1, n_kv, d}, type: :f32) |> Nx.multiply(0.19))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      new_v =
+        Nx.sin(Nx.iota({b, 1, n_kv, d}, type: :f32) |> Nx.multiply(0.23))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      k_cache =
+        Nx.cos(Nx.iota({b, t_max, n_kv, d}, type: :f32) |> Nx.multiply(0.03))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      v_cache =
+        Nx.sin(Nx.iota({b, t_max, n_kv, d}, type: :f32) |> Nx.multiply(0.05))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        EMLX.kv_cache_attention(
+          EMLX.Backend.from_nx(q),
+          EMLX.Backend.from_nx(new_k),
+          EMLX.Backend.from_nx(new_v),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          offset,
+          scale
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      q_t = Nx.transpose(q, axes: [0, 2, 1, 3])
+
+      k_valid_t =
+        k_upd |> Nx.slice_along_axis(0, valid_len, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+      v_valid_t =
+        v_upd |> Nx.slice_along_axis(0, valid_len, axis: 1) |> Nx.transpose(axes: [0, 2, 1, 3])
+
+      expected =
+        Fast.scaled_dot_product_attention(q_t, k_valid_t, v_valid_t, scale)
+        |> Nx.transpose(axes: [0, 2, 1, 3])
+
+      assert_all_close(
+        attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        atol: 1.0e-3,
+        rtol: 1.0e-3
+      )
+    end
   end
 
   describe "EMLX.Fast.kv_cache_sdpa_update/8 (eager)" do
@@ -690,6 +1086,16 @@ defmodule EMLX.FastTest do
     |> Nx.multiply(Nx.new_axis(v_heads, 2))
     |> Nx.sum(axes: [3])
     |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defp explicit_causal_mask(t_q, valid_len, type) do
+    kv_offset = valid_len - t_q
+    row = Nx.iota({t_q}, type: :s32) |> Nx.reshape({1, 1, t_q, 1}) |> gpu()
+    col = Nx.iota({valid_len}, type: :s32) |> Nx.reshape({1, 1, 1, valid_len}) |> gpu()
+    causal = Nx.less_equal(col, Nx.add(row, kv_offset))
+    zero = Nx.tensor(0.0, type: type) |> gpu()
+    neginf = Nx.Constants.neg_infinity(type) |> gpu()
+    Nx.select(causal, zero, neginf)
   end
 
   defp repeat_kv_heads(kv, 1), do: kv

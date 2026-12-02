@@ -439,29 +439,14 @@ kv_cache_attention_impl(ErlNifEnv *env, TensorArg q, TensorArg new_k,
   auto v_valid_t = mlx::core::transpose(v_valid, {0, 2, 1, 3}, device);
 
   // 4. SDPA over the valid slice.
-  //    T_new == 1 (decode): no mask — single query is trivially causal.
-  //    T_new > 1  (prefill): build an additive causal mask in q's dtype to avoid
-  //    any float32 promotion that would mismatch BF16 Q/K/V tensors.
-  auto build_prefill_mask = [&]() -> mlx::core::array {
-    auto mask_dtype = q->dtype();
-    auto zero_val   = mlx::core::zeros({}, mask_dtype, device);
-    auto neginf_val = mlx::core::full({}, -std::numeric_limits<float>::infinity(), mask_dtype, device);
-
-    // Causal: query position i can attend to key position j iff j <= i + kv_offset.
-    int kv_offset = valid_len - T_q;
-    auto row = mlx::core::reshape(mlx::core::arange(T_q,   mlx::core::int32, device), {1, 1, T_q, 1},   device);
-    auto col = mlx::core::reshape(mlx::core::arange(valid_len, mlx::core::int32, device), {1, 1, 1, valid_len}, device);
-    auto causal_bool = mlx::core::less_equal(
-        col, mlx::core::add(row, mlx::core::array(kv_offset, mlx::core::int32), device), device);
-
-    return mlx::core::where(causal_bool, zero_val, neginf_val, device);
-  };
-
-  auto attn_t = (T_new == 1)
-    ? mlx::core::fast::scaled_dot_product_attention(
-          q_t, k_valid_t, v_valid_t, (float)scale, "", std::nullopt, std::nullopt, /*force_fused=*/false, device)
-    : mlx::core::fast::scaled_dot_product_attention(
-          q_t, k_valid_t, v_valid_t, (float)scale, "array", build_prefill_mask(), std::nullopt, /*force_fused=*/false, device);
+  //    T_q == 1 (decode): no mask -- single query is trivially causal.
+  //    T_q > 1  (prefill / chunked prefill): use MLX's native "causal" mode,
+  //    which aligns the last query to the last key (j <= i + valid_len - T_q)
+  //    without materializing an O(T_q * valid_len) additive mask tensor.
+  const char *mask_mode = (T_q == 1) ? "" : "causal";
+  auto attn_t = mlx::core::fast::scaled_dot_product_attention(
+      q_t, k_valid_t, v_valid_t, (float)scale, mask_mode, std::nullopt,
+      std::nullopt, /*force_fused=*/false, device);
 
   // 5. Transpose output back: {B, N_q, T_q, D} → {B, T_q, N_q, D} (Bumblebee format).
   auto attn_out = mlx::core::transpose(attn_t, {0, 2, 1, 3}, device);
@@ -632,6 +617,7 @@ kv_cache_sdpa_update_impl(ErlNifEnv *env, TensorArg q, TensorArg new_k,
                           TensorArg v_cache, int offset, double scale,
                           mlx::core::Device device) {
   int B       = q->shape(0);
+  int T_q     = q->shape(2);
   int N_kv    = new_k->shape(1);
   int T_new   = new_k->shape(2);
   int D       = q->shape(3);
@@ -665,27 +651,13 @@ kv_cache_sdpa_update_impl(ErlNifEnv *env, TensorArg q, TensorArg new_k,
       v_upd, to_shape({0, 0, 0, 0}), to_shape({B, N_kv, valid_len, D}), device);
 
   // 3. SDPA: q / k_valid / v_valid are already in {B, N, T, D} format.
-  //    Decode (T_new == 1): no mask — single query is trivially causal.
-  //    Prefill (T_new > 1): additive causal mask in q's dtype.
-  auto build_prefill_mask = [&]() -> mlx::core::array {
-    auto mask_dtype = q->dtype();
-    auto zero_val   = mlx::core::zeros({}, mask_dtype, device);
-    auto neginf_val = mlx::core::full({}, -std::numeric_limits<float>::infinity(), mask_dtype, device);
-    int kv_offset = valid_len - T_new;
-    auto row = mlx::core::reshape(
-        mlx::core::arange(T_new,     mlx::core::int32, device), {1, 1, T_new, 1},     device);
-    auto col = mlx::core::reshape(
-        mlx::core::arange(valid_len, mlx::core::int32, device), {1, 1, 1, valid_len}, device);
-    auto causal_bool = mlx::core::less_equal(
-        col, mlx::core::add(row, mlx::core::array(kv_offset, mlx::core::int32), device), device);
-    return mlx::core::where(causal_bool, zero_val, neginf_val, device);
-  };
-
-  auto attn_out = (T_new == 1)
-    ? mlx::core::fast::scaled_dot_product_attention(
-          *q, k_valid, v_valid, (float)scale, "", std::nullopt, std::nullopt, /*force_fused=*/false, device)
-    : mlx::core::fast::scaled_dot_product_attention(
-          *q, k_valid, v_valid, (float)scale, "array", build_prefill_mask(), std::nullopt, /*force_fused=*/false, device);
+  //    Decode (T_q == 1): no mask -- single query is trivially causal.
+  //    Prefill (T_q > 1): native MLX "causal" mode aligns the last query to
+  //    the last key (j <= i + valid_len - T_q) without allocating a mask array.
+  const char *mask_mode = (T_q == 1) ? "" : "causal";
+  auto attn_out = mlx::core::fast::scaled_dot_product_attention(
+      *q, k_valid, v_valid, (float)scale, mask_mode, std::nullopt,
+      std::nullopt, /*force_fused=*/false, device);
   // k_cache_owned and v_cache_owned destruct here → use_count 2 → 1.
 
   return {attn_out, k_upd, v_upd};
