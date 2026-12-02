@@ -279,15 +279,28 @@ template <> struct Decoder<TensorArg> {
   }
 };
 
-// Device atom (`:cpu` / `:gpu`) -> mlx::core::Device, matching DEVICE_PARAM.
+// Device atom (`:cpu` / `:gpu`) or `{device_atom, index}` tuple -> mlx::core::Device.
 template <> struct Decoder<mlx::core::Device> {
   static DecodeResult<mlx::core::Device> try_decode(ErlNifEnv *env,
                                                     const ERL_NIF_TERM &term) {
     std::string atom_val;
-    if (!nx::nif::get_atom(env, term, atom_val)) {
-      return DecodeError{"Unable to get device atom in NIF", term};
+    if (nx::nif::get_atom(env, term, atom_val)) {
+      return string2device(atom_val);
     }
-    return string2device(atom_val);
+
+    const ERL_NIF_TERM *elems = nullptr;
+    int arity = 0;
+    if (enif_get_tuple(env, term, &arity, &elems) && arity == 2 &&
+        nx::nif::get_atom(env, elems[0], atom_val)) {
+      int index = 0;
+      if (!enif_get_int(env, elems[1], &index) || index < 0) {
+        return DecodeError{"Unable to get non-negative device index in NIF", term};
+      }
+      auto dev = string2device(atom_val);
+      return mlx::core::Device(dev.type, index);
+    }
+
+    return DecodeError{"Unable to get device atom in NIF", term};
   }
 };
 
@@ -378,6 +391,13 @@ ERL_NIF_TERM nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[],
 
 } // namespace emlx_fine
 
+// Declares `NAME##_impl(ErlNifEnv*, <typed args>...)` as a `fine`-dispatched
+// sync NIF named `NAME` returning `{:ok, encoded}` / `{:error, msg}`.
+#define FINE_SYNC_NIF(NAME)                                                  \
+  ERL_NIF_TERM NAME(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {    \
+    return emlx_fine::nif(env, argc, argv, NAME##_impl, #NAME);              \
+  }
+
 // Declares `NAME##_impl(ErlNifEnv*, <typed args>...)` (typed body, written
 // by the caller right above this macro) as a `fine`-dispatched sync NIF
 // named `NAME`, then wires it into the existing ASYNC_NIF/nif_funcs[]
@@ -385,7 +405,5 @@ ERL_NIF_TERM nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[],
 // generated `NAME`/`NAME_async` symbols and registered arity are
 // unchanged, so no emlx_nif.cpp registration-table edits are needed.
 #define FINE_ASYNC_NIF(NAME)                                                 \
-  ERL_NIF_TERM NAME(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {    \
-    return emlx_fine::nif(env, argc, argv, NAME##_impl, #NAME);              \
-  }                                                                          \
+  FINE_SYNC_NIF(NAME)                                                        \
   ASYNC_NIF(NAME)

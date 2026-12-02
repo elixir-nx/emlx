@@ -2693,6 +2693,53 @@ defmodule EMLX do
   end
 
   @doc """
+  Returns a map of hardware properties for `device` (defaults to
+  `default_device/0`).
+
+  Accepts `:cpu`, `:gpu`, or `{device, index}` (for example `{:gpu, 0}`).
+  Keys are strings and values are strings or non-negative integers; the exact
+  set of keys depends on the MLX backend (for example `"architecture"`,
+  `"device_name"`, `"memory_size"`, `"max_buffer_length"`,
+  `"max_recommended_working_set_size"`, and `"resource_limit"` on Metal, or
+  `"architecture"` and `"device_name"` on CPU). Returns an empty map if the
+  requested device or index is unavailable.
+
+  ## Examples
+
+      iex> info = EMLX.device_info(:cpu)
+      iex> is_map(info)
+      true
+  """
+  @spec device_info(:cpu | :gpu | {:cpu | :gpu, non_neg_integer()}) :: %{
+          optional(String.t()) => String.t() | non_neg_integer()
+        }
+  def device_info(device \\ default_device()) do
+    arg =
+      case device do
+        dev when dev in [:cpu, :gpu] ->
+          dev
+
+        {dev, index} when dev in [:cpu, :gpu] and is_integer(index) and index >= 0 ->
+          {dev, index}
+
+        {dev, index} when dev in [:cpu, :gpu] and is_integer(index) ->
+          raise ArgumentError, "expected non-negative device index, got: #{index}"
+
+        {dev, _index} when is_atom(dev) ->
+          raise ArgumentError, "unknown device #{inspect(dev)}"
+
+        dev when is_atom(dev) ->
+          raise ArgumentError, "unknown device #{inspect(dev)}"
+
+        other ->
+          raise ArgumentError,
+                "expected device to be :cpu, :gpu, or {device, index}, got: #{inspect(other)}"
+      end
+
+    EMLX.NIF.device_info(arg) |> unwrap!()
+  end
+
+  @doc """
   Returns a map with current memory usage information.
 
   Keys:
