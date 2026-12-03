@@ -73,15 +73,34 @@ EMLX relies on the [MLX](https://github.com/ml-explore/mlx) library to function,
 
 #### Using precompiled binaries
 
-While the default configuration should be suitable for most cases, there is however a number of environment variables that you may want to use in order to customize the variant of MLX binary.
+While the default configuration should be suitable for most cases, you can customize the MLX binary variant via `config :emlx` in `config/config.exs` or via environment variables. Environment variables take precedence over `config :emlx`, which takes precedence over the built-in defaults (`env > config > default`):
 
-The binaries are always downloaded to match the current configuration, so you should set the environment variables in .bash_profile or a similar configuration file so you don't need to export it in every shell session.
+```elixir
+# config/config.exs
+config :emlx,
+  jit: true,                 # LIBMLX_ENABLE_JIT (default: true on macOS, false elsewhere)
+  debug: false,              # LIBMLX_ENABLE_DEBUG (default: false)
+  build: false,              # LIBMLX_BUILD (default: false)
+  macos_compat: false,       # LIBMLX_MACOS_COMPAT (default: false)
+  deployment_target: nil,    # LIBMLX_DEPLOYMENT_TARGET (default: "26.2" precompiled, host macOS for source builds)
+  libmlx_version: nil,       # LIBMLX_VERSION (default: pinned MLX version)
+  cache_dir: nil,            # LIBMLX_CACHE (default: OS user cache dir)
+  archive_path: nil          # MLX_ARCHIVE_PATH (default: computed archive path)
+```
 
-##### `LIBMLX_VERSION`
+Because these options are evaluated when `:emlx` is compiled, changing `config :emlx` requires recompiling the dependency:
 
-The version of the MLX binary to download. By default EMLX will always use the latest version possible.
+```bash
+mix deps.compile emlx --force
+```
 
-##### `LIBMLX_MACOS_COMPAT`
+If you prefer environment variables, export them in `.bash_profile` or a similar shell configuration file so they stay consistent across sessions.
+
+##### `LIBMLX_VERSION` (`config :emlx, libmlx_version: ...`)
+
+The version of the MLX binary to download. By default EMLX uses its pinned MLX version.
+
+##### `LIBMLX_MACOS_COMPAT` (`config :emlx, macos_compat: ...`)
 
 Defaults to `false`.
 
@@ -92,35 +111,39 @@ On Apple Silicon macOS, precompiled libmlx archives are keyed by deployment targ
 | `26.2` (default)  | macOS 26.2+ | yes             |
 | `14.0`            | macOS 14+   | no              |
 
-The reduced featureset is only the missing **ahead-of-time NAX kernels** — MLX's fast GEMM/attention paths on Apple's `MetalPerformancePrimitives` (Metal 4). The `14.0` archive still provides normal Metal GPU ops. On macOS 26.2+, `LIBMLX_ENABLE_JIT=true` can still JIT-compile NAX at runtime even with the `14.0` archive.
+The reduced featureset is only the missing **ahead-of-time NAX kernels** -- MLX's fast GEMM/attention paths on Apple's `MetalPerformancePrimitives` (Metal 4). The `14.0` archive still provides normal Metal GPU ops. On macOS 26.2+, Metal JIT (`jit: true`) can still JIT-compile NAX at runtime even with the `14.0` archive.
 
-Set `LIBMLX_MACOS_COMPAT=true` to download the `14.0` archive. Use this on macOS 15 (and any host older than 26.2); the default `26.2` build will refuse to compile there instead of crashing the VM at runtime.
+Set `LIBMLX_MACOS_COMPAT=true` (or `config :emlx, macos_compat: true`) to download the `14.0` archive. Use this on macOS 15 (and any host older than 26.2); the default `26.2` build will refuse to compile there instead of crashing the VM at runtime.
 
-##### `LIBMLX_DEPLOYMENT_TARGET`
+##### `LIBMLX_DEPLOYMENT_TARGET` (`config :emlx, deployment_target: ...`)
 
-Optional explicit override of the macOS deployment target segment. Accepted values: `26.2`, `14.0`. When set, this wins over `LIBMLX_MACOS_COMPAT`.
+Optional explicit override of the macOS deployment target segment. Accepted values for precompiled archives: `26.2`, `14.0` (source builds accept any dotted macOS version such as `14.0` or `15.0`). When set, this wins over `LIBMLX_MACOS_COMPAT` / `:macos_compat`.
 
-##### `LIBMLX_ENABLE_JIT`
+##### `LIBMLX_ENABLE_JIT` (`config :emlx, jit: ...`)
 
-Defaults to `false`.
+Defaults to `true` on macOS (`apple-darwin`) and `false` on non-Darwin targets (Linux/Windows).
 
-Using JIT compilation for Metal kernels when set to `true`.
+Uses JIT compilation for Metal kernels when `true`. Set `LIBMLX_ENABLE_JIT=false` or `config :emlx, jit: false` on macOS to use the non-JIT precompiled archive or disable `MLX_METAL_JIT` for source builds.
 
-##### `LIBMLX_ENABLE_DEBUG`
+##### `LIBMLX_ENABLE_DEBUG` (`config :emlx, debug: ...`)
 
 Defaults to `false`.
 
 Enhance metal debug workflow by enabling debug information in the Metal shaders when set to `true`.
 
-##### `LIBMLX_CACHE`
+##### `LIBMLX_CACHE` (`config :emlx, cache_dir: ...`)
 
 The directory to store the downloaded and built archives in. Defaults to the standard cache location for the given operating system.
 
+##### `MLX_ARCHIVE_PATH` (`config :emlx, archive_path: ...`)
+
+Optional path to a local prebuilt libmlx archive tarball, bypassing automatic download.
+
 #### Compiling from source
 
-If you want to compile MLX from source, you can do so by setting the `LIBMLX_BUILD` environment variable to `true`.
+If you want to compile MLX from source, set `LIBMLX_BUILD=true` or `config :emlx, build: true`.
 
-Environment variables listed in the previous section will still apply.
+All options listed in the previous section also apply to source builds. On macOS, source builds leave `CMAKE_OSX_DEPLOYMENT_TARGET` unset by default (targeting the host macOS version) unless `:deployment_target` / `LIBMLX_DEPLOYMENT_TARGET` or `:macos_compat` / `LIBMLX_MACOS_COMPAT` is set.
 
 #### Testing on macOS 15
 
@@ -131,4 +154,4 @@ export LIBMLX_MACOS_COMPAT=true
 cd emlx && mix deps.get && mix test
 ```
 
-Without that flag, compilation fails with a message naming `LIBMLX_MACOS_COMPAT` instead of crashing the VM at runtime.
+Without `LIBMLX_MACOS_COMPAT=true` (or `config :emlx, macos_compat: true`), compilation fails with a message naming both options instead of crashing the VM at runtime.
