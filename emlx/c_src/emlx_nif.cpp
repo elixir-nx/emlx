@@ -1365,6 +1365,35 @@ NIF(is_available) {
   CATCH()
 }
 
+// Reads static device metadata only, so it runs on the calling BEAM scheduler
+// without a worker. Converts `size_t` entries to `uint64_t` so `fine::Encoder`
+// works uniformly on platforms where `size_t` and `uint64_t` are distinct types.
+std::unordered_map<std::string, std::variant<std::string, uint64_t>>
+device_info_impl(ErlNifEnv *, mlx::core::Device device) {
+  using Value = std::variant<std::string, uint64_t>;
+  const auto &info = mlx::core::device_info(device);
+  std::unordered_map<std::string, Value> result;
+  result.reserve(info.size());
+
+  for (const auto &[key, value] : info) {
+    result.emplace(
+        key,
+        std::visit(
+            [](const auto &entry) -> Value {
+              using T = std::decay_t<decltype(entry)>;
+              if constexpr (std::is_same_v<T, std::string>) {
+                return entry;
+              } else {
+                return static_cast<uint64_t>(entry);
+              }
+            },
+            value));
+  }
+
+  return result;
+}
+FINE_SYNC_NIF(device_info)
+
 NIF(strides) {
   TENSOR_PARAM(0, t);
 
@@ -2053,6 +2082,7 @@ static ErlNifFunc nif_funcs[] = {
     {"metal_start_capture", 1, metal_start_capture},
     {"metal_stop_capture", 0, metal_stop_capture},
     {"is_available", 1, is_available},
+    {"device_info", 1, device_info},
 
     // ── Worker control NIFs.
     {"command_queue_new", 1, command_queue_new},
