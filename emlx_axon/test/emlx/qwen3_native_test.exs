@@ -596,6 +596,86 @@ defmodule EMLXAxon.Qwen3NativeTest do
         rtol: 1.0e-5
       )
     end
+
+    test "matches explicit causal mask for tiled bf16 chunked GQA prefill" do
+      {b, t_q, n_q, n_kv, offset, t_max, head_dim} = {1, 128, 8, 2, 384, 512, 64}
+      valid_len = offset + t_q
+      theta = 1_000_000.0
+      scale = 1.0 / :math.sqrt(head_dim)
+
+      q =
+        Nx.sin(Nx.iota({b, t_q, n_q, head_dim}, type: :f32) |> Nx.multiply(0.05))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      k =
+        Nx.cos(Nx.iota({b, t_q, n_kv, head_dim}, type: :f32) |> Nx.multiply(0.07))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      v =
+        Nx.sin(Nx.iota({b, t_q, n_kv, head_dim}, type: :f32) |> Nx.multiply(0.09))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      k_cache =
+        Nx.cos(Nx.iota({b, n_kv, t_max, head_dim}, type: :f32) |> Nx.multiply(0.02))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      v_cache =
+        Nx.sin(Nx.iota({b, n_kv, t_max, head_dim}, type: :f32) |> Nx.multiply(0.03))
+        |> Nx.as_type(:bf16)
+        |> gpu()
+
+      {attn_ref, k_upd_ref, v_upd_ref} =
+        Qwen3Plugin.kv_cache_attention(
+          EMLX.Backend.from_nx(q),
+          EMLX.Backend.from_nx(k),
+          EMLX.Backend.from_nx(v),
+          EMLX.Backend.from_nx(k_cache),
+          EMLX.Backend.from_nx(v_cache),
+          offset,
+          scale,
+          head_dim,
+          theta
+        )
+
+      attn = EMLX.Backend.to_nx(attn_ref)
+      k_upd = EMLX.Backend.to_nx(k_upd_ref)
+      v_upd = EMLX.Backend.to_nx(v_upd_ref)
+
+      q_rope =
+        q
+        |> Nx.transpose(axes: [0, 2, 1, 3])
+        |> EMLX.Fast.rope(head_dim, false, theta, 1.0, offset)
+
+      k_valid = Nx.slice_along_axis(k_upd, 0, valid_len, axis: 2)
+      v_valid = Nx.slice_along_axis(v_upd, 0, valid_len, axis: 2)
+
+      row = Nx.iota({t_q}, type: :s32) |> Nx.reshape({1, 1, t_q, 1}) |> gpu()
+      col = Nx.iota({valid_len}, type: :s32) |> Nx.reshape({1, 1, 1, valid_len}) |> gpu()
+      causal = Nx.less_equal(col, Nx.add(row, offset))
+
+      mask =
+        Nx.select(
+          causal,
+          Nx.tensor(0.0, type: :bf16) |> gpu(),
+          Nx.Constants.neg_infinity(:bf16) |> gpu()
+        )
+
+      expected =
+        EMLX.Fast.scaled_dot_product_attention(q_rope, k_valid, v_valid, scale, mask)
+        |> Nx.transpose(axes: [0, 2, 1, 3])
+        |> Nx.reshape({b, t_q, n_q * head_dim})
+
+      assert_all_close(
+        attn |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        expected |> Nx.as_type(:f32) |> Nx.backend_transfer(Nx.BinaryBackend),
+        atol: 1.0e-3,
+        rtol: 1.0e-3
+      )
+    end
   end
 
   describe "dense Qwen3 native helpers" do
