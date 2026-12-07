@@ -10,30 +10,34 @@ defmodule EMLXAxon.Llama.Rope do
     scaling = Map.get(config, :rope_scaling)
 
     freqs =
-      case scaling do
-        nil ->
-          head_dim
-          |> base_inv_freqs(theta)
-          |> mlx_freqs_from_inv_freqs()
+      Nx.with_default_backend(Nx.BinaryBackend, fn ->
+        case scaling do
+          nil ->
+            head_dim
+            |> base_inv_freqs(theta)
+            |> mlx_freqs_from_inv_freqs()
 
-        %{type: :llama3} = opts ->
-          opts
-          |> llama3_inv_freqs(head_dim, theta)
-          |> mlx_freqs_from_inv_freqs()
+          %{type: :llama3} = opts ->
+            opts
+            |> llama3_inv_freqs(head_dim, theta)
+            |> mlx_freqs_from_inv_freqs()
 
-        other ->
-          raise ArgumentError,
-                "native dense Llama generation supports nil or :llama3 rope scaling, got: #{inspect(other)}"
-      end
+          other ->
+            raise ArgumentError,
+                  "native dense Llama generation supports nil or :llama3 rope scaling, got: #{inspect(other)}"
+        end
+      end)
 
-    Nx.backend_transfer(freqs, @gpu)
+    freqs
+    |> Nx.as_type(:f32)
+    |> Nx.backend_transfer(@gpu)
   end
 
   defp base_inv_freqs(head_dim, theta) do
     dims = div(head_dim, 2)
 
     range =
-      Nx.iota({dims}, type: :f32)
+      Nx.iota({dims}, type: :f64)
       |> Nx.multiply(2.0)
       |> Nx.divide(head_dim)
 
