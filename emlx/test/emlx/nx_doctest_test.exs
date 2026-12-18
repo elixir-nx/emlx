@@ -12,7 +12,7 @@ defmodule EMLX.Nx.DoctestTest do
 
                                  {:unix, _} ->
                                    [
-                                     # aarch64
+                                     # x86_64 Linux result differs from the aarch64-biased doctest
                                      ifft: 2,
                                      irfft: 2
                                    ]
@@ -21,28 +21,28 @@ defmodule EMLX.Nx.DoctestTest do
                                    []
                                end)
 
-  @rounding_error [
+  # 2 ULPs of f32 expressed in f64 ULPs.  MLX computes transcendentals
+  # internally in f32 and upcasts to f64, so for the f64 doctests the
+  # precision gap is at most 2 × ε(f32) = 2 × 1.19e-7 ≈ 2.38e-7, which
+  # equals 2 × (ε(f32) / ε(f64)) ≈ 1_073_741_824 f64 ULPs.
+  @f32_prec 1_073_741_824
+
+  # Functions from Nx.Shared.unary_math_funs/0 whose doctests use f64 inputs.
+  # MLX computes in f32 and upcasts, so the results differ by up to @f32_prec
+  # f64 ULPs from the BinaryBackend reference.
+  @f64_via_f32 [
     exp: 1,
     erf: 1,
     erfc: 1,
     expm1: 1,
     atan: 1,
     sigmoid: 1,
-    round: 1,
     asinh: 1,
     asin: 1,
     tan: 1,
     cos: 1,
-    standard_deviation: 2,
     cosh: 1,
-    log10: 1,
     acos: 1,
-    covariance: 3,
-    # These fail because we're using different representation types
-    atan2: 2,
-    as_type: 2,
-    from_binary: 3,
-    # f64 precision: MLX GPU math differs slightly from CPU reference values
     acosh: 1,
     atanh: 1,
     cbrt: 1,
@@ -56,8 +56,14 @@ defmodule EMLX.Nx.DoctestTest do
     tanh: 1
   ]
 
-  @to_be_fixed [
-    :moduledoc
+  # Triple-form list for numeric_doctest :only (adds the per-function ulps override)
+  @f64_via_f32_entries Enum.map(@f64_via_f32, fn {f, a} -> {f, a, ulps: @f32_prec} end)
+
+  # These have f32 or exact-integer doctests; the default 4-ULP tolerance suffices.
+  @default_numeric_doctests [
+    standard_deviation: 2,
+    covariance: 3,
+    log10: 1
   ]
 
   @not_supported [
@@ -71,169 +77,39 @@ defmodule EMLX.Nx.DoctestTest do
     reflect: 2
   ]
 
+  # Semantic or representation mismatches that tolerance cannot fix:
+  #   atan2/2, as_type/2, from_binary/3 — MLX uses f32 where the reference
+  #   uses f64, producing type mismatches in the doctest output.
+  #   round/1 — MLX uses round-half-to-even (banker's rounding), the Nx
+  #   doctest expects round-half-up.
+  @not_compatible [
+    atan2: 2,
+    as_type: 2,
+    from_binary: 3,
+    round: 1
+  ]
+
+  @to_be_fixed [
+    :moduledoc
+  ]
+
   doctest Nx,
-    except: @rounding_error ++ @os_specific_rounding_error ++ @not_supported ++ @to_be_fixed
+    except:
+      @f64_via_f32 ++
+        @default_numeric_doctests ++
+        @not_compatible ++
+        @os_specific_rounding_error ++
+        @not_supported ++
+        @to_be_fixed
 
-  describe "f64 rounding error approximations" do
-    test "acosh/1 scalar" do
-      assert_all_close(Nx.acosh(Nx.tensor(1, type: :f64)), Nx.tensor(0.0, type: :f64))
-    end
+  numeric_doctest(Nx, only: @f64_via_f32_entries)
+  numeric_doctest(Nx, only: @default_numeric_doctests)
 
-    test "acosh/1 vector" do
-      assert_all_close(
-        Nx.acosh(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([0.0, 1.3169578969248166, 1.762747174039086], names: [:x], type: :f64)
-      )
-    end
-
-    test "atanh/1 scalar" do
-      assert_all_close(
-        Nx.atanh(Nx.tensor(0.1, type: :f64)),
-        Nx.tensor(0.10033534773107558, type: :f64)
-      )
-    end
-
-    test "atanh/1 vector" do
-      assert_all_close(
-        Nx.atanh(Nx.tensor([0.1, 0.5, 0.9], names: [:x], type: :f64)),
-        Nx.tensor([0.10033534773107558, 0.5493061443340549, 1.4722194895832204],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-
-    test "cbrt/1 scalar" do
-      assert_all_close(Nx.cbrt(Nx.tensor(1, type: :f64)), Nx.tensor(1.0, type: :f64))
-    end
-
-    test "cbrt/1 vector" do
-      assert_all_close(
-        Nx.cbrt(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([1.0, 1.2599210498948732, 1.4422495703074083], names: [:x], type: :f64)
-      )
-    end
-
-    test "erf_inv/1 scalar" do
-      assert_all_close(
-        Nx.erf_inv(Nx.tensor(0.1, type: :f64)),
-        Nx.tensor(0.08885598780483887, type: :f64)
-      )
-    end
-
-    test "erf_inv/1 vector" do
-      assert_all_close(
-        Nx.erf_inv(Nx.tensor([0.1, 0.5, 0.9], names: [:x], type: :f64)),
-        Nx.tensor([0.08885598780483887, 0.47693629334671295, 1.1630871013750377],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-
-    test "log/1 scalar" do
-      assert_all_close(Nx.log(Nx.tensor(1, type: :f64)), Nx.tensor(0.0, type: :f64))
-    end
-
-    test "log/1 vector" do
-      assert_all_close(
-        Nx.log(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([0.0, 0.6931471805599453, 1.0986122886681098], names: [:x], type: :f64)
-      )
-    end
-
-    test "log1p/1 scalar" do
-      assert_all_close(
-        Nx.log1p(Nx.tensor(1, type: :f64)),
-        Nx.tensor(0.6931471805599453, type: :f64)
-      )
-    end
-
-    test "log1p/1 vector" do
-      assert_all_close(
-        Nx.log1p(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([0.6931471805599453, 1.0986122886681098, 1.3862943611198906],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-
-    test "rsqrt/1 scalar" do
-      assert_all_close(Nx.rsqrt(Nx.tensor(1, type: :f64)), Nx.tensor(1.0, type: :f64))
-    end
-
-    test "rsqrt/1 vector" do
-      assert_all_close(
-        Nx.rsqrt(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([1.0, 0.7071067811865475, 0.5773502691896258], names: [:x], type: :f64)
-      )
-    end
-
-    test "sin/1 scalar" do
-      assert_all_close(
-        Nx.sin(Nx.tensor(1, type: :f64)),
-        Nx.tensor(0.8414709848078965, type: :f64)
-      )
-    end
-
-    test "sin/1 vector" do
-      assert_all_close(
-        Nx.sin(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([0.8414709848078965, 0.9092974268256817, 0.1411200080598672],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-
-    test "sinh/1 scalar" do
-      assert_all_close(
-        Nx.sinh(Nx.tensor(1, type: :f64)),
-        Nx.tensor(1.1752011936438014, type: :f64)
-      )
-    end
-
-    test "sinh/1 vector" do
-      assert_all_close(
-        Nx.sinh(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([1.1752011936438014, 3.6268604078470186, 10.017874927409903],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-
-    test "sqrt/1 scalar" do
-      assert_all_close(Nx.sqrt(Nx.tensor(1, type: :f64)), Nx.tensor(1.0, type: :f64))
-    end
-
-    test "sqrt/1 vector" do
-      assert_all_close(
-        Nx.sqrt(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([1.0, 1.4142135623730951, 1.7320508075688772], names: [:x], type: :f64)
-      )
-    end
-
-    test "tanh/1 scalar" do
-      assert_all_close(
-        Nx.tanh(Nx.tensor(1, type: :f64)),
-        Nx.tensor(0.7615941559557649, type: :f64)
-      )
-    end
-
-    test "tanh/1 vector" do
-      assert_all_close(
-        Nx.tanh(Nx.tensor([1, 2, 3], names: [:x], type: :f64)),
-        Nx.tensor([0.7615941559557649, 0.9640275800758169, 0.9950547536867305],
-          names: [:x],
-          type: :f64
-        )
-      )
-    end
-  end
-
-  describe "Linux rounding error approximations" do
+  describe "aarch64 approximations" do
+    # On x86_64 Linux the irfft result for this input has a small non-zero 4th
+    # element instead of exactly 0.0.  The exact doctest is excluded on Linux
+    # via @os_specific_rounding_error above; this test covers all platforms
+    # with assert_all_close.
     test "irfft/2 real-valued input (4th element rounds to ~0 on aarch64)" do
       assert_all_close(
         Nx.irfft(Nx.tensor([5.0, 1.0, -1.0, 1.0])),
