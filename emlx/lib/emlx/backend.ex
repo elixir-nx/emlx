@@ -2275,6 +2275,11 @@ defmodule EMLX.Backend do
     eigenvalues = EMLX.take_along_axis(eigenvalues, order, -1)
     eigenvectors = EMLX.take_along_axis(eigenvectors, EMLX.reshape(order, column_shape), -1)
 
+    column_norms =
+      eigenvectors |> EMLX.multiply(eigenvectors) |> EMLX.sum([-2], true) |> EMLX.sqrt()
+
+    eigenvectors = EMLX.divide(eigenvectors, column_norms)
+
     {to_nx(eigenvalues, out_eigenvals), to_nx(eigenvectors, out_eigenvecs)}
   end
 
