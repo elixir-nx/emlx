@@ -24,7 +24,6 @@ use_gpu? =
 Application.put_env(:nx, :default_backend, backend)
 Application.put_env(:emlx, :default_device, default_device)
 
-Code.require_file("conformance.exs", __DIR__)
 conformance_exclude = EMLX.Conformance.configure(backend, default_device)
 
 # ── Distributed (peer) test setup ────────────────────────────────────────────
