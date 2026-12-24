@@ -442,6 +442,42 @@ window_scatter_impl_compiler(const mlx::core::array &tensor_t,
 static const mlx::core::Device k_linalg_cpu(mlx::core::Device::DeviceType::cpu,
                                             0);
 
+static mlx::core::array nx_argreduce(const mlx::core::array &input, int axis,
+                                    bool keepdims, bool tie_break_high,
+                                    bool largest, mlx::core::StreamOrDevice stream) {
+  using namespace mlx::core;
+
+  auto reduce = [&](const array &values, bool max) {
+    if (axis < 0)
+      return max ? argmax(values, keepdims, stream) : argmin(values, keepdims, stream);
+    return max ? argmax(values, axis, keepdims, stream)
+               : argmin(values, axis, keepdims, stream);
+  };
+  auto reversed = [&](const array &values) {
+    return axis < 0 ? flip(values, stream) : flip(values, axis, stream);
+  };
+
+  if (input.ndim() == 0)
+    return reduce(input, largest);
+
+  auto result = reduce(tie_break_high ? reversed(input) : input, largest);
+  auto last_index = (axis < 0 ? input.size() : input.shape(axis)) - 1;
+  auto last = full({}, last_index, result.dtype(), stream);
+
+  if (tie_break_high)
+    result = subtract(last, result, stream);
+
+  if (!issubdtype(input.dtype(), floating))
+    return result;
+
+  // Nx chooses the last NaN independently of numeric ties.
+  auto nan_mask = isnan(input, stream);
+  auto nan_indices = reduce(reversed(astype(nan_mask, uint8, stream)), true);
+  auto has_nan = axis < 0 ? any(nan_mask, keepdims, stream)
+                         : any(nan_mask, axis, keepdims, stream);
+  return where(has_nan, subtract(last, nan_indices, stream), result, stream);
+}
+
 static const std::unordered_map<std::string, OpFn> op_registry = {
     // ── cast ──────────────────────────────────────────────────────────────
     {"astype",
@@ -761,23 +797,18 @@ static const std::unordered_map<std::string, OpFn> op_registry = {
        return mlx::core::min(ops[0], axes, keepdims, stream);
      }},
 
-    // argmax / argmin — iattrs = [axis, keep_axis_int]; axis = -1 means global.
+    // argmax / argmin — iattrs = [axis, keep_axis, tie_break_high].
+    // Axis -1 means a global reduction.
     {"argmax",
      [](const auto &ops, const auto &attrs, mlx::core::StreamOrDevice stream) {
-       int axis = static_cast<int>(attrs[0]);
-       bool keepdims = static_cast<bool>(attrs[1]);
-       if (axis < 0)
-         return mlx::core::argmax(ops[0], keepdims, stream);
-       return mlx::core::argmax(ops[0], axis, keepdims, stream);
+       return nx_argreduce(ops[0], static_cast<int>(attrs[0]), attrs[1] != 0,
+                           attrs[2] != 0, true, stream);
      }},
 
     {"argmin",
      [](const auto &ops, const auto &attrs, mlx::core::StreamOrDevice stream) {
-       int axis = static_cast<int>(attrs[0]);
-       bool keepdims = static_cast<bool>(attrs[1]);
-       if (axis < 0)
-         return mlx::core::argmin(ops[0], keepdims, stream);
-       return mlx::core::argmin(ops[0], axis, keepdims, stream);
+       return nx_argreduce(ops[0], static_cast<int>(attrs[0]), attrs[1] != 0,
+                           attrs[2] != 0, false, stream);
      }},
 
     // ── dot ───────────────────────────────────────────────────────────────────

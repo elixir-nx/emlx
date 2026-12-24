@@ -963,6 +963,7 @@ defmodule EMLX.Native.Expr do
       operand_ref = Map.fetch!(state.node_to_ref, tensor.data.id)
       axis = opts[:axis]
       keep_axis = if opts[:keep_axis], do: 1, else: 0
+      tie_break_high = if opts[:tie_break] == :high, do: 1, else: 0
 
       norm_axis =
         cond do
@@ -974,7 +975,8 @@ defmodule EMLX.Native.Expr do
       state = %{
         state
         | instructions: [
-            {ref, unquote(op), [operand_ref], [norm_axis, keep_axis]} | state.instructions
+            {ref, unquote(op), [operand_ref], [norm_axis, keep_axis, tie_break_high]}
+            | state.instructions
           ]
       }
 
