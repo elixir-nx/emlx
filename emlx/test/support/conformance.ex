@@ -104,10 +104,9 @@ defmodule EMLX.Conformance do
     {"Nx.LinAlg.qr/2", "random square, tall and wide matrices reconstruct"},
     {"Nx.LinAlg.solve/2", "complex matrix"},
     {"Nx.LinAlg.triangular_solve/3", "complex matrix"},
-    # These eigh cases depend on the reference ordering or tolerance behavior.
-    {"Nx.LinAlg.eigh/2", "eigenvalues of vectorized matrices"},
+    # The reference asserts particular eigenvector signs, which aren't unique.
     {"Nx.LinAlg.eigh/2", "eigenvectors of vectorized matrices"},
-    {"Nx.LinAlg.eigh/2", "keeps eigenvalues that are small only in absolute terms"},
+    # These fixtures depend on unsupported complex QR.
     {"Nx.LinAlg.eigh/2", "random matrices with different eigenvalues"},
     {"Nx.LinAlg.eigh/2", "random matrices with close eigenvalues"},
     # MLX expects different RHS shapes for these batched solves.
