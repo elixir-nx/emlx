@@ -854,14 +854,17 @@ defmodule EMLX.Backend do
       axis = opts[:axis]
       keep_axis = opts[:keep_axis] == true
 
-      t_mx = from_nx(tensor)
+      {device, _} = t_mx = from_nx(tensor)
+      axes = if axis, do: [axis], else: Nx.axes(tensor)
+      last_index = if axis, do: Nx.axis_size(tensor, axis) - 1, else: Nx.size(tensor) - 1
+      last_index_mx = EMLX.scalar_tensor(last_index, :uint32, device)
 
-      # Check for NaNs in the original tensor (before any reversal)
+      # Nx selects the last NaN regardless of the numeric tie-break option.
       is_nan_mx = EMLX.is_nan(t_mx)
 
       # Cast bool to uint8 before argmax: the sort kernel for bool_ is not compiled
       # in libmlx's metallib, but sort_mbsort_uint8 is available.
-      is_nan_u8 = EMLX.astype(is_nan_mx, :uint8)
+      is_nan_u8 = is_nan_mx |> EMLX.astype(:uint8) |> reverse_mlx(tensor.shape, axes)
 
       nan_index_mx =
         if axis do
@@ -919,7 +922,7 @@ defmodule EMLX.Backend do
             result
         end
 
-      # Use NaN index if any NaN exists, otherwise use regular result
+      nan_index_mx = EMLX.subtract(last_index_mx, nan_index_mx)
       result = EMLX.where(has_nan_mx, nan_index_mx, result)
 
       result

@@ -87,8 +87,6 @@ defmodule EMLX.Conformance do
     {"Nx.conv/2", "vectorized inputs"},
     # Different eager padding, NaN and rounding behavior in MLX.
     {"Nx.window_scatter_min/5", "same padding"},
-    {"Nx.argmax/2", "works with non finites"},
-    {"Nx.argmin/2", "works with non finites"},
     {"Nx.sign/1", "returns NaN for NaN"},
     {"Nx.round/1", "named tensor"},
     # Float conversion loses the distinctions these tests require.
