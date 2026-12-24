@@ -1,4 +1,5 @@
 #include "emlx/compiler.hpp"
+#include "emlx/expm1.hpp"
 #include "emlx_nif_shared.hpp"
 #include "emlx/plugin/registry.hpp"
 
@@ -1064,7 +1065,11 @@ UNARY_OP(cosh)
 UNARY_OP(erf)
 UNARY_OP2(erf_inv, erfinv)
 UNARY_OP(exp)
-UNARY_OP(expm1)
+NIF(expm1) {
+  TENSOR_PARAM(0, tensor);
+  DEVICE_PARAM(1, device);
+  TENSOR(emlx::expm1(*tensor, device));
+}
 UNARY_OP(log)
 UNARY_OP(log1p)
 UNARY_OP(rsqrt)
