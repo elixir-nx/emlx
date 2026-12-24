@@ -10,6 +10,7 @@
 // integers, no lockstep parity table to maintain.
 
 #include "emlx/compiler.hpp"
+#include "emlx/expm1.hpp"
 #include "emlx_runtime_call_bridge.hpp"
 #include "mlx/allocator.h"
 #include "mlx/compile_impl.h"
@@ -479,7 +480,7 @@ static const std::unordered_map<std::string, OpFn> op_registry = {
     {"erf", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::erf(ops[0], stream); }},
     {"erf_inv", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::erfinv(ops[0], stream); }},
     {"exp", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::exp(ops[0], stream); }},
-    {"expm1", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::expm1(ops[0], stream); }},
+    {"expm1", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return emlx::expm1(ops[0], stream); }},
     {"log", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::log(ops[0], stream); }},
     {"log1p", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::log1p(ops[0], stream); }},
     {"rsqrt", [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) { return mlx::core::rsqrt(ops[0], stream); }},

@@ -136,14 +136,6 @@ defmodule EMLX.Conformance do
   ]
 
   @gpu_exclusions [
-    # The Metal expm1 kernel has a range-reduction error on these f32 cases.
-    {"Nx.expm1/1", "NaN and infinity"},
-    {"Nx.expm1/1", "compiled"},
-    {"Nx.expm1/1", "keeps axis names"},
-    {"Nx.expm1/1", "overflow and underflow"},
-    {"Nx.expm1/1", "promotes integers to floats"},
-    {"Nx.expm1/1", "real values"},
-    {"Nx.expm1/1", "vectorized input"},
     # Missing Metal kernels and unsupported scatter types.
     {"Nx.acosh/1", "complex scalar"},
     {"Nx.asinh/1", "complex scalar"},
