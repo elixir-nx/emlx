@@ -2050,6 +2050,12 @@ static const std::unordered_map<std::string, MultiOpFn> multi_op_registry = {
     {"eigh",
      [](const auto &ops, const auto &, mlx::core::StreamOrDevice stream) -> std::vector<mlx::core::array> {
        auto [w, v] = mlx::core::linalg::eigh(ops[0], "L", k_linalg_cpu);
+       // Sort the eigenvector columns with their eigenvalues.
+       auto order = mlx::core::argsort(
+           mlx::core::negative(mlx::core::abs(w, k_linalg_cpu), k_linalg_cpu), -1, k_linalg_cpu);
+       w = mlx::core::take_along_axis(w, order, -1, k_linalg_cpu);
+       auto column_order = mlx::core::expand_dims(order, -2, k_linalg_cpu);
+       v = mlx::core::take_along_axis(v, column_order, -1, k_linalg_cpu);
        return contiguous_all({w, v});
      }},
 

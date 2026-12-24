@@ -2267,6 +2267,14 @@ defmodule EMLX.Backend do
     # so used to fall back to `Nx.LinAlg`'s much slower eager `default_expr`.
     t = to_typed_ref(from_nx(tensor), tensor.type, {:f, 32})
     {eigenvalues, eigenvectors} = EMLX.linalg_eigh(t, :L)
+
+    # Nx orders eigenvalues by decreasing magnitude; MLX returns ascending values.
+    order = eigenvalues |> EMLX.abs() |> EMLX.negate() |> EMLX.argsort(-1)
+    order_shape = EMLX.shape(order)
+    column_shape = Tuple.insert_at(order_shape, tuple_size(order_shape) - 1, 1)
+    eigenvalues = EMLX.take_along_axis(eigenvalues, order, -1)
+    eigenvectors = EMLX.take_along_axis(eigenvectors, EMLX.reshape(order, column_shape), -1)
+
     {to_nx(eigenvalues, out_eigenvals), to_nx(eigenvectors, out_eigenvecs)}
   end
 

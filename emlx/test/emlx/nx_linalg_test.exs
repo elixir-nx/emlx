@@ -99,6 +99,23 @@ defmodule EMLX.Nx.LinalgTest do
   end
 
   describe "native linalg: eigh/1" do
+    test "batched eigenvalues are ordered by magnitude with matching eigenvectors" do
+      input = Nx.tensor([[[-1.0, 3.0], [3.0, -1.0]], [[1.0, 2.0], [2.0, 1.0]]])
+      expected = Nx.tensor([[-4.0, 2.0], [3.0, -1.0]])
+
+      for decompose <- [&Nx.LinAlg.eigh/1, Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: EMLX)] do
+        {values, vectors} = decompose.(input)
+        assert_all_close(values, expected, ulps: 2)
+
+        reconstructed =
+          vectors
+          |> Nx.multiply(Nx.new_axis(values, -2))
+          |> Nx.dot([2], [0], Nx.transpose(vectors, axes: [0, 2, 1]), [1], [0])
+
+        assert_all_close(reconstructed, input, ulps: 4)
+      end
+    end
+
     test "eigenvalue decomposition: A ≈ V @ diag(λ) @ V^T" do
       # symmetric positive-definite matrix
       a = Nx.tensor([[4.0, 2.0], [2.0, 3.0]])
