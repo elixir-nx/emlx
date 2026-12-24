@@ -2190,12 +2190,20 @@ defmodule EMLX.Backend do
   end
 
   @impl true
-  def block(%Nx.Block.LinAlg.Solve{}, out, [a, b], _fun) do
-    a_f = to_typed_ref(from_nx(a), a.type, {:f, 32})
-    b_f = to_typed_ref(from_nx(b), b.type, {:f, 32})
+  def block(%Nx.Block.LinAlg.Solve{} = struct, out, [a, b] = args, fun) do
+    {device, _ref} = a_mx = from_nx(a)
 
-    EMLX.linalg_solve(a_f, b_f)
-    |> to_nx(out)
+    case device do
+      :cpu ->
+        a_f = to_typed_ref(a_mx, a.type, {:f, 32})
+        b_f = to_typed_ref(from_nx(b), b.type, {:f, 32})
+
+        EMLX.linalg_solve(a_f, b_f)
+        |> to_nx(out)
+
+      :gpu ->
+        eager_fallback(device, struct, args, fun)
+    end
   end
 
   @impl true
@@ -2248,17 +2256,25 @@ defmodule EMLX.Backend do
   end
 
   @impl true
-  def block(%Nx.Block.LinAlg.LU{}, {out_p, out_l, out_u}, [tensor], _fun) do
-    t = to_typed_ref(from_nx(tensor), tensor.type, {:f, 32})
-    [p_pivot, l, u] = EMLX.linalg_lu(t)
+  def block(%Nx.Block.LinAlg.LU{} = struct, {out_p, out_l, out_u}, [tensor], fun) do
+    {device, _ref} = t_mx = from_nx(tensor)
 
-    # MLX returns P as a uint32 pivot index vector; convert to permutation matrix
-    n = elem(out_p.shape, tuple_size(out_p.shape) - 1)
-    p_nx = to_nx(p_pivot)
-    eye = Nx.eye(n, type: out_p.type, backend: Backend)
-    p_matrix = Nx.take(eye, p_nx, axis: 0)
+    case device do
+      :cpu ->
+        t = to_typed_ref(t_mx, tensor.type, {:f, 32})
+        [p_pivot, l, u] = EMLX.linalg_lu(t)
 
-    {p_matrix, to_nx(l, out_l), to_nx(u, out_u)}
+        # MLX returns P as a uint32 pivot index vector; convert to permutation matrix
+        n = elem(out_p.shape, tuple_size(out_p.shape) - 1)
+        p_nx = to_nx(p_pivot)
+        eye = Nx.eye(n, type: out_p.type, backend: Backend)
+        p_matrix = Nx.take(eye, p_nx, axis: 0)
+
+        {p_matrix, to_nx(l, out_l), to_nx(u, out_u)}
+
+      :gpu ->
+        eager_fallback(device, struct, [tensor], fun)
+    end
   end
 
   @impl true
