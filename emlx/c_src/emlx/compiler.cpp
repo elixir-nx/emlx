@@ -929,14 +929,14 @@ static const std::unordered_map<std::string, OpFn> op_registry = {
          int len_i = lengths[i];
          int str_i = strides_v[i];
          // clamped_start = clip(start_arr, 0, dim_i - len_i)
-         auto s = mlx::core::astype(ops[dyn_op_idx++], mlx::core::int32, stream);
-         auto zero = mlx::core::zeros({}, mlx::core::int32, stream);
-         auto max_s = mlx::core::full({}, input_shape[i] - len_i, mlx::core::int32, stream);
-         auto clamped = mlx::core::minimum(mlx::core::maximum(s, zero, stream), max_s, stream);
-         // idx = arange(len_i) * str_i + clamped
-         auto base = mlx::core::arange(0, len_i, 1, mlx::core::int32, stream);
-         if (str_i != 1)
-           base = mlx::core::multiply(base, mlx::core::full({}, str_i, mlx::core::int32, stream), stream);
+         const auto &start = ops[dyn_op_idx++];
+         auto dtype = start.dtype() == mlx::core::uint64 ? mlx::core::uint64 : mlx::core::int64;
+         auto s = mlx::core::astype(start, dtype, stream);
+         auto zero = mlx::core::zeros({}, dtype, stream);
+         auto max_s = mlx::core::full({}, input_shape[i] - len_i, dtype, stream);
+         auto clamped = mlx::core::astype(
+             mlx::core::clip(s, zero, max_s, stream), mlx::core::int32, stream);
+         auto base = mlx::core::arange(0, len_i, str_i, mlx::core::int32, stream);
          auto idx = mlx::core::add(base, clamped, stream);
          result = mlx::core::take(result, idx, i, stream);
        }

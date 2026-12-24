@@ -83,9 +83,8 @@ defmodule EMLX.Conformance do
     {"Nx.rsqrt/1", "complex values"},
     {"Nx.sqrt/1", "complex values"},
     {"Nx.sigmoid/1", "complex scalar"},
-    # Batch groups and dynamic negative tensor indices.
+    # MLX convolution does not support batch groups.
     {"Nx.conv/2", "vectorized inputs"},
-    {"Nx.slice/3", "access with tensor indices"},
     # Different eager padding, NaN and rounding behavior in MLX.
     {"Nx.window_scatter_min/5", "same padding"},
     {"Nx.argmax/2", "works with non finites"},
