@@ -42,7 +42,8 @@ defmodule EMLXAxon.MixProject do
     [
       {:elixir_make, "~> 0.6"},
       emlx_dep(),
-      {:nx, "~> 1.1"},
+      # The Axon suite uses released Nx even when testing a local EMLX checkout.
+      {:nx, "~> 1.1", override: System.get_env("EMLX_AXON_LOCAL_EMLX") == "true"},
       {:axon, "~> 0.9"},
       {:bumblebee, "~> 0.7"},
       {:ex_doc, "~> 0.34", only: :docs}

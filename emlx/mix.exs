@@ -22,6 +22,7 @@ defmodule EMLX.MixProject do
       description: "MLX bindings and backend for Nx",
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
+      test_paths: ["test", "deps/nx/nx/conformance"],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       docs: docs(),
@@ -76,7 +77,9 @@ defmodule EMLX.MixProject do
     [
       {:elixir_make, "~> 0.6"},
       {:fine, "~> 0.2.0", runtime: false},
-      {:nx, "~> 1.1"},
+      # Use GitHub Nx until a Hex release ships the conformance suite.
+      {:nx,
+       github: "elixir-nx/nx", ref: "937b8a9b3164242125004a3a486b18ab9a509a61", sparse: "nx"},
       {:telemetry, "~> 1.0"},
       {:ex_doc, "~> 0.34", only: :docs}
     ]

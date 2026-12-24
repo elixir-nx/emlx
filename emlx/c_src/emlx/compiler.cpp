@@ -14,6 +14,7 @@
 #include "mlx/allocator.h"
 #include "mlx/compile_impl.h"
 #include "mlx/primitives.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -345,12 +346,43 @@ window_scatter_impl_compiler(const mlx::core::array &tensor_t,
   auto windows_flat = mlx::core::reshape(window_view, to_shape(flat_shape), stream);
 
   auto arg_idx = [&]() -> mlx::core::array {
-    if (scatter_max) {
+    const bool has_padding =
+        std::ranges::any_of(low_pad, [](int pad) { return pad > 0; }) ||
+        std::ranges::any_of(high_pad, [](int pad) { return pad > 0; });
+
+    if (scatter_max && !has_padding) {
       return mlx::core::argmax(windows_flat, n, false, stream);
     }
-    auto m = mlx::core::min(windows_flat, std::vector<int>{n}, true, stream);
-    auto mask =
-        mlx::core::astype(mlx::core::equal(windows_flat, m, stream), mlx::core::uint32, stream);
+
+    auto valid = mlx::core::ones({}, mlx::core::bool_, stream);
+    if (has_padding) {
+      auto padded_valid = mlx::core::pad(
+          mlx::core::ones(tensor_t.shape(), mlx::core::bool_, stream), all_axes,
+          to_shape(low_pad), to_shape(high_pad),
+          mlx::core::zeros({}, mlx::core::bool_, stream), "constant", stream);
+      valid = mlx::core::reshape(
+          compiler_sliding_window_view(padded_valid, window, strides, stream),
+          to_shape(flat_shape), stream);
+
+      // Repeat the first real value in the padding so it cannot change the
+      // extreme. The validity mask below keeps padding out of ties.
+      auto first_valid = mlx::core::argmax(valid, n, true, stream);
+      auto fill = mlx::core::take_along_axis(windows_flat, first_valid, n, stream);
+      windows_flat = mlx::core::where(valid, windows_flat, fill, stream);
+    }
+
+    auto extreme = scatter_max
+                       ? mlx::core::max(windows_flat, std::vector<int>{n}, true, stream)
+                       : mlx::core::min(windows_flat, std::vector<int>{n}, true, stream);
+    auto matches = mlx::core::equal(windows_flat, extreme, stream);
+    auto mask = mlx::core::astype(
+        mlx::core::logical_and(valid, matches, stream), mlx::core::uint32, stream);
+
+    // An all-padding window selects index zero and is cropped after scattering.
+    if (scatter_max) {
+      return mlx::core::argmax(mask, n, false, stream);
+    }
+
     auto arange_k =
         mlx::core::astype(mlx::core::arange(0, K, 1, stream), mlx::core::uint32, stream);
     std::vector<int> arange_shape(n + 1, 1);
