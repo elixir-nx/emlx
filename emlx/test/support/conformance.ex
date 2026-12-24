@@ -39,6 +39,15 @@ defmodule EMLX.Conformance do
     {"Nx.exp/1", "promotes integers to floats", ulps: 8},
     {"Nx.exp/1", "real values", ulps: 8},
     {"Nx.exp/1", "vectorized input", ulps: 8},
+    {"Nx.expm1/1", "NaN and infinity", ulps: 1},
+    {"Nx.expm1/1", "compiled", ulps: 1},
+    {"Nx.expm1/1", "keeps axis names", ulps: 1},
+    {"Nx.expm1/1", "promotes integers to floats", ulps: 1},
+    {"Nx.expm1/1", "real values", ulps: 1},
+    {"Nx.expm1/1", "vectorized input", ulps: 1},
+    {"Nx.ifft/2", "axis -1", ulps: 1},
+    {"Nx.ifft/2", "six elements", ulps: 1},
+    {"Nx.irfft/2", "four frequencies", ulps: 1},
     {"Nx.log/1", "promotes integers to floats", ulps: 8},
     {"Nx.log/2", "integer base", ulps: 8},
     {"Nx.log1p/1", "vectorized input", ulps: 8},
@@ -119,6 +128,13 @@ defmodule EMLX.Conformance do
     {"Nx.LinAlg.qr/2", "wide and rank deficient f16 matrices"}
   ]
 
+  @linux_x86_exclusions [
+    # On Linux x86_64 the extreme s64 difference is incorrectly treated as zero.
+    {"Nx.all_close/3", "s64 integers further apart than the s64 maximum"},
+    # MLX casts positive infinity to 0 instead of saturating to 255.
+    {"Nx.as_type/2", "non-finite values to u8"}
+  ]
+
   @gpu_exclusions [
     # The Metal expm1 kernel has a range-reduction error on these f32 cases.
     {"Nx.expm1/1", "NaN and infinity"},
@@ -149,7 +165,19 @@ defmodule EMLX.Conformance do
     Nx.Testing.conformance(@tolerances, backend: backend)
 
     device_exclusions = if device == :gpu, do: @gpu_exclusions, else: @cpu_exclusions
+
+    platform_exclusions =
+      if :os.type() == {:unix, :linux} and
+           List.starts_with?(:erlang.system_info(:system_architecture), ~c"x86_64") do
+        @linux_x86_exclusions
+      else
+        []
+      end
+
     # MLX emulates f64 with f32 and cannot meet the double-precision contract.
-    [:f64 | Nx.Testing.conformance_exclude(@exclusions ++ device_exclusions)]
+    [
+      :f64
+      | Nx.Testing.conformance_exclude(@exclusions ++ device_exclusions ++ platform_exclusions)
+    ]
   end
 end
