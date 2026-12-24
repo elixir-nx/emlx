@@ -1816,7 +1816,8 @@ defmodule EMLX.Backend do
   @impl true
   def window_scatter_min(out, tensor, source, init_value, window_dims_tuple, opts) do
     window_scatter_function(
-      &Nx.argmin(&1, axis: -1, tie_break: :high),
+      :argmin,
+      :high,
       out,
       tensor,
       source,
@@ -1829,7 +1830,8 @@ defmodule EMLX.Backend do
   @impl true
   def window_scatter_max(out, tensor, source, init_value, window_dims_tuple, opts) do
     window_scatter_function(
-      &Nx.argmax(&1, axis: -1),
+      :argmax,
+      :low,
       out,
       tensor,
       source,
@@ -1839,12 +1841,14 @@ defmodule EMLX.Backend do
     )
   end
 
-  defp window_scatter_function(function, out, tensor, source, init_value, window_dims_tuple, opts) do
+  defp window_scatter_function(op, tie_break, out, tensor, source, init_value, window_dims, opts) do
+    {device, _} = from_nx(tensor)
+    backend = {EMLX.Backend, device: device}
+    {low_pad, high_pad} = Enum.unzip(opts[:padding])
+
     unfold_flat = fn tensor ->
       {device, _} = t_mx = from_nx(tensor)
       pad_value_mx = EMLX.scalar_tensor(0, EMLX.scalar_type(t_mx), device)
-
-      {low_pad, high_pad} = Enum.unzip(opts[:padding])
 
       padded_mx = EMLX.pad(t_mx, Nx.axes(tensor), low_pad, high_pad, pad_value_mx)
 
@@ -1852,7 +1856,7 @@ defmodule EMLX.Backend do
         sliding_window_view(
           padded_mx,
           EMLX.shape(padded_mx),
-          window_dims_tuple,
+          window_dims,
           opts[:strides]
         )
 
@@ -1862,7 +1866,7 @@ defmodule EMLX.Backend do
       {to_keep, to_flatten} =
         unfolded_shape
         |> Tuple.to_list()
-        |> Enum.split(-tuple_size(window_dims_tuple))
+        |> Enum.split(-tuple_size(window_dims))
 
       flat_shape =
         to_keep
@@ -1872,10 +1876,35 @@ defmodule EMLX.Backend do
       Nx.reshape(unfolded, flat_shape)
     end
 
-    arg_idx =
-      tensor
-      |> then(unfold_flat)
-      |> then(function)
+    windows = unfold_flat.(tensor)
+
+    {arg_idx, source} =
+      if Enum.any?(opts[:padding], &(&1 != {0, 0})) do
+        valid = Nx.broadcast(Nx.tensor(1, type: :u8, backend: backend), tensor.shape)
+        valid = unfold_flat.(valid)
+
+        neutral =
+          case op do
+            :argmin -> Nx.Constants.max(tensor.type, backend: backend)
+            :argmax -> Nx.Constants.min(tensor.type, backend: backend)
+          end
+
+        masked = Nx.select(valid, windows, neutral)
+        index = apply(Nx, op, [masked, [axis: -1, keep_axis: true, tie_break: tie_break]])
+        extreme = Nx.take_along_axis(masked, index, axis: -1)
+        nan = Nx.is_nan(extreme)
+        matches = Nx.select(nan, Nx.is_nan(windows), Nx.equal(windows, extreme))
+        candidates = Nx.logical_and(valid, matches)
+
+        # A real element can equal the padding sentinel. Select only valid
+        # winners, and drop updates for windows made entirely of padding.
+        index = Nx.argmax(candidates, axis: -1, tie_break: tie_break)
+        last = Nx.argmax(candidates, axis: -1, tie_break: :high)
+        index = Nx.select(Nx.squeeze(nan, axes: [-1]), last, index)
+        {index, Nx.select(Nx.any(valid, axes: [-1]), source, 0)}
+      else
+        {apply(Nx, op, [windows, [axis: -1, tie_break: tie_break]]), source}
+      end
 
     indices_to_flatten =
       tensor
@@ -1883,7 +1912,7 @@ defmodule EMLX.Backend do
       |> Enum.map(fn axis ->
         tensor
         |> Nx.shape()
-        |> Nx.iota(axis: axis, backend: EMLX.Backend)
+        |> Nx.iota(axis: axis, backend: backend)
         |> then(unfold_flat)
         |> Nx.take_along_axis(Nx.new_axis(arg_idx, -1), axis: -1)
       end)
@@ -1896,7 +1925,7 @@ defmodule EMLX.Backend do
     flat_source = Nx.flatten(source)
 
     init_value
-    |> Nx.backend_transfer(EMLX.Backend)
+    |> Nx.backend_transfer(backend)
     |> Nx.broadcast(out.shape)
     |> Nx.indexed_add(indices, flat_source)
     |> Nx.as_type(out.type)

@@ -85,8 +85,7 @@ defmodule EMLX.Conformance do
     {"Nx.sigmoid/1", "complex scalar"},
     # MLX convolution does not support batch groups.
     {"Nx.conv/2", "vectorized inputs"},
-    # Different eager padding, NaN and rounding behavior in MLX.
-    {"Nx.window_scatter_min/5", "same padding"},
+    # Different NaN and rounding behavior in MLX.
     {"Nx.sign/1", "returns NaN for NaN"},
     {"Nx.round/1", "named tensor"},
     # Float conversion loses the distinctions these tests require.
