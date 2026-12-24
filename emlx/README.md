@@ -128,11 +128,7 @@ On a macOS 15 machine locally:
 
 ```bash
 export LIBMLX_MACOS_COMPAT=true
-cd emlx && MIX_ENV=test mix deps.get && mix test
+cd emlx && mix deps.get && mix test
 ```
-
-The test environment runs the conformance suite from Nx's GitHub repository.
-Run it on its own with `mix test deps_test/nx/nx/conformance` from the `emlx`
-directory. To refresh the pinned Nx revision, run `MIX_ENV=test mix deps.update nx`.
 
 Without that flag, compilation fails with a message naming `LIBMLX_MACOS_COMPAT` instead of crashing the VM at runtime.

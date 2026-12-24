@@ -22,9 +22,6 @@ defmodule EMLX.MixProject do
       description: "MLX bindings and backend for Nx",
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
-      deps_path: deps_path(Mix.env()),
-      lockfile: lockfile(Mix.env()),
-      test_paths: ["test", Path.join(deps_path(:test), "nx/nx/conformance")],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       docs: docs(),
@@ -75,21 +72,13 @@ defmodule EMLX.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
-  defp deps_path(:test), do: "deps_test"
-  defp deps_path(_), do: "deps"
-
-  defp lockfile(:test), do: "mix.test.lock"
-  defp lockfile(_), do: "mix.lock"
-
-  # Use GitHub Nx until a Hex release ships the conformance suite.
-  defp nx_dep(:test), do: {:nx, github: "elixir-nx/nx", branch: "main", sparse: "nx"}
-  defp nx_dep(_), do: {:nx, "~> 1.1"}
-
   defp deps do
     [
       {:elixir_make, "~> 0.6"},
       {:fine, "~> 0.2.0", runtime: false},
-      nx_dep(Mix.env()),
+      # Use GitHub Nx until a Hex release ships the conformance suite.
+      {:nx,
+       github: "elixir-nx/nx", ref: "937b8a9b3164242125004a3a486b18ab9a509a61", sparse: "nx"},
       {:telemetry, "~> 1.0"},
       {:ex_doc, "~> 0.34", only: :docs}
     ]
