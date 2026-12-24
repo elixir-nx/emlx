@@ -144,13 +144,6 @@ defmodule EMLX.Conformance do
     {"Nx.expm1/1", "promotes integers to floats"},
     {"Nx.expm1/1", "real values"},
     {"Nx.expm1/1", "vectorized input"},
-    # These operations reach MLX CPU-only LU and solve kernels.
-    "Nx.LinAlg.determinant/1",
-    "Nx.LinAlg.invert/1",
-    "Nx.LinAlg.lu/1",
-    "Nx.LinAlg.solve/2",
-    {"Nx.LinAlg.matrix_power/2", "inverse"},
-    {"Nx.LinAlg.matrix_power/2", "negative power of exactly invertible matrices"},
     # Missing Metal kernels and unsupported scatter types.
     {"Nx.acosh/1", "complex scalar"},
     {"Nx.asinh/1", "complex scalar"},
