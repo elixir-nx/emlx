@@ -75,13 +75,10 @@ jobs:
         working-directory: emlx
         run: |
           export PATH="${{ steps.setup.outputs.path }}:${PATH}"
-          if [ "${{ matrix.job.build }}" = "true" ]; then
-            export LIBMLX_BUILD=true
-          fi
           mix test --warnings-as-errors
 
   macos:
-    name: ${{ matrix.job.os }} ${{ matrix.job.gpu && 'gpu' || 'cpu' }}${{ matrix.job.build && ' source' || '' }} (${{ matrix.job.elixir }}, ${{ matrix.job.otp }})
+    name: ${{ matrix.job.os }} ${{ matrix.job.gpu && 'gpu' || 'cpu' }} (${{ matrix.job.elixir }}, ${{ matrix.job.otp }})
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -89,13 +86,9 @@ jobs:
         job:
           # Format only on Elixir 1.20 / OTP 28 so CI matches local formatter output
           - { os: macos-26, otp: "28.5.0.1", elixir: "1.20.1", lint: true }
-          - { os: macos-26, otp: "25.3.2.15", elixir: "1.17.0", build: true }
           - { os: macos-26, otp: "25.3.2.15", elixir: "1.17.0", gpu: true }
-          - { os: macos-26, otp: "25.3.2.15", elixir: "1.17.0", gpu: true, build: true }
     env:
       MIX_ENV: test
-      LIBMLX_BUILD: ${{ matrix.job.build && 'true' || 'false' }}
-      LIBMLX_CACHE: ${{ github.workspace }}/.libmlx
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -129,17 +122,6 @@ jobs:
         with:
           path: ${{ github.workspace }}/emlx/deps
           key: ${{ matrix.job.os }}-Elixir-v${{ matrix.job.elixir }}-OTP-${{ matrix.job.otp }}-${{ hashFiles(format('{0}/emlx/mix.lock', github.workspace)) }}-v1
-
-      - name: Cache MLX source build
-        if: ${{ matrix.job.build }}
-        uses: actions/cache@v4
-        with:
-          # Keep the Makefile prerequisites alongside the installed library.
-          path: |
-            .libmlx/libmlx-*-build
-            .libmlx/mlx/*-build.tar.gz
-            .libmlx/mlx/src-*-build
-          key: mlx-${{ matrix.job.os }}-${{ runner.arch }}-${{ hashFiles('emlx/mix.exs', 'emlx/Makefile') }}
 
       - name: Install dependencies
         if: ${{ steps.mix-cache.outputs.cache-hit != 'true' }}
