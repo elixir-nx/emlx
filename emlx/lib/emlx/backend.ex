@@ -503,7 +503,7 @@ defmodule EMLX.Backend do
       start_indices
       |> Enum.zip(lengths)
       |> Enum.with_index(fn {start, len}, axis ->
-        min(to_number(start), elem(input_shape, axis) - len)
+        to_number(start) |> max(0) |> min(elem(input_shape, axis) - len)
       end)
 
     stops = Enum.zip_with(starts, lengths, &(&1 + &2))
