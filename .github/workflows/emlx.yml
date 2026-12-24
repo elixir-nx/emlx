@@ -131,8 +131,8 @@ jobs:
         uses: actions/cache@v4
         id: mix-cache # id to use in retrieve action
         with:
-          path: ${{ github.workspace }}/emlx/deps
-          key: ${{ matrix.job.os }}-Elixir-v${{ matrix.job.elixir }}-OTP-${{ matrix.job.otp }}-${{ hashFiles(format('{0}/emlx/mix.lock', github.workspace)) }}-v1
+          path: ${{ github.workspace }}/emlx/deps_test
+          key: ${{ matrix.job.os }}-Elixir-v${{ matrix.job.elixir }}-OTP-${{ matrix.job.otp }}-${{ hashFiles('emlx/mix.test.lock') }}-v1
 
       - name: Install dependencies
         if: ${{ steps.mix-cache.outputs.cache-hit != 'true' }}
@@ -185,7 +185,9 @@ jobs:
           fi
 
           if [ "${{ matrix.job.gpu }}" = "true" ]; then
-            find test -name "*_test.exs" -exec bash -c 'NAME={}; echo -e "\n\n----$NAME----\n"; mix test $NAME' \;
+            set -o pipefail
+            find test deps_test/nx/nx/conformance -name "*_test.exs" -print0 |
+              xargs -0 -n 1 mix test --warnings-as-errors
           else
             mix test --warnings-as-errors
           fi

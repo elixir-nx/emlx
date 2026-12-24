@@ -24,6 +24,9 @@ use_gpu? =
 Application.put_env(:nx, :default_backend, backend)
 Application.put_env(:emlx, :default_device, default_device)
 
+Code.require_file("conformance.exs", __DIR__)
+conformance_exclude = EMLX.Conformance.configure(backend, default_device)
+
 # ── Distributed (peer) test setup ────────────────────────────────────────────
 # Mirrors EXLA's approach: try to start epmd + a named primary node, then
 # spin up one peer node. If any step fails (e.g. epmd unavailable, network
@@ -70,4 +73,6 @@ gpu_exclude =
 debug_flags_exclude =
   if System.get_env("EMLX_DEBUG_FLAGS") == "1", do: [], else: [:debug_flags_functional]
 
-ExUnit.start(exclude: distributed_exclude ++ gpu_exclude ++ debug_flags_exclude)
+ExUnit.start(
+  exclude: distributed_exclude ++ gpu_exclude ++ debug_flags_exclude ++ conformance_exclude
+)
