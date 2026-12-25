@@ -89,9 +89,15 @@ defmodule EMLXAxon.LlamaGenerateTest do
   end
 
   test "fused greedy forward matches per-layer logits and cache updates" do
+    # Unscaled iota weights overflow the f16 feed-forward projection.
+    weights =
+      Nx.Defn.Composite.traverse(params(), fn tensor ->
+        if Nx.rank(tensor) == 2, do: Nx.divide(tensor, 64), else: tensor
+      end)
+
     {:ok, state} =
       DenseLoader.from_model_info(%{
-        params: %Axon.ModelState{data: params()},
+        params: %Axon.ModelState{data: weights},
         spec: spec()
       })
 
@@ -104,6 +110,7 @@ defmodule EMLXAxon.LlamaGenerateTest do
 
     {native_token, native_cache} = Model.forward_greedy(input_ids, native_cache, 0, state)
     {logits, composed_cache} = Model.forward(input_ids, composed_cache, 0, state)
+    assert Enum.all?(Nx.to_flat_list(logits), &is_number/1)
     composed_token = Sampler.greedy(logits)
 
     assert Nx.to_number(native_token) == Nx.to_number(composed_token)
@@ -112,6 +119,7 @@ defmodule EMLXAxon.LlamaGenerateTest do
     next_input = Nx.reshape(native_token, {1, 1})
     {native_token, native_cache} = Model.forward_greedy(next_input, native_cache, 2, state)
     {logits, composed_cache} = Model.forward(next_input, composed_cache, 2, state)
+    assert Enum.all?(Nx.to_flat_list(logits), &is_number/1)
     composed_token = Sampler.greedy(logits)
 
     assert Nx.to_number(native_token) == Nx.to_number(composed_token)
