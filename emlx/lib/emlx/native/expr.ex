@@ -2511,14 +2511,14 @@ defmodule EMLX.Native.Expr do
   defp expand_block_via_default(id, in_args, default_expr, state) do
     inner_ordered = EMLX.Defn.Tree.post_order(default_expr, &scope_dependencies/1)
 
-    # The inner :parameter nodes that the default expression reaches. A parameter can be
-    # unused, so each one maps to the parent-scope arg at its own position (args[0]), not
-    # to the next arg in order. The tensor args come before the option lists.
+    # Nx numbers tensor leaves across containers in traversal order. The default
+    # may skip inputs, so use each parameter's original position (args[0]).
     inner_params = Enum.filter(inner_ordered, &(&1.data.op == :parameter))
 
     parent_arg_refs =
       in_args
       |> Enum.take_while(&(not is_list(&1)))
+      |> Composite.flatten_list()
       |> Enum.map(&Map.fetch!(state.node_to_ref, &1.data.id))
 
     inner_param_id_set = MapSet.new(inner_params, & &1.data.id)
