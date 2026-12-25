@@ -2849,6 +2849,22 @@ defmodule EMLX.Native.ExprTest do
       assert Nx.to_flat_list(Nx.Defn.jit(fun, compiler: EMLX).(a, b)) == [20.0, 40.0]
     end
 
+    test "a block default reads container leaves in parameter order" do
+      a = Nx.tensor([1.0, 2.0], backend: EMLX.Backend)
+      b = Nx.tensor([10.0, 20.0], backend: EMLX.Backend)
+      c = Nx.tensor([100.0, 200.0], backend: EMLX.Backend)
+
+      fun = fn a, b, c ->
+        Nx.block(%EMLX.Native.ExprTest.IgnoredArgBlock{}, [{a, %{value: b}}, c], {b, c}, fn
+          _struct, {_a, %{value: b}}, c -> {Nx.add(b, c), Nx.subtract(c, b)}
+        end)
+      end
+
+      {sum, diff} = Nx.Defn.jit(fun, compiler: EMLX).(a, b, c)
+      assert Nx.to_flat_list(sum) == [110.0, 220.0]
+      assert Nx.to_flat_list(diff) == [90.0, 180.0]
+    end
+
     test "all_close: close tensors vs EMLX.Backend" do
       a = Nx.tensor([1.0, 2.0, 3.0], type: :f32, backend: EMLX.Backend)
       b = Nx.tensor([1.0, 2.0, 3.0 + 1.0e-7], type: :f32, backend: EMLX.Backend)
