@@ -937,7 +937,10 @@ defmodule EMLXAxon.Qwen3.Native do
       # Match MLX quantized_matmul promotion from the activation dtype (norm/embed)
       # plus lm_head scales/biases — not the packed uint weight dtype.
       logits_type:
-        logits_output_type(norm || embed_tokens || List.first(lm_head_operands) || lm_head, lm_head)
+        logits_output_type(
+          norm || embed_tokens || List.first(lm_head_operands) || lm_head,
+          lm_head
+        )
     }
   end
 

@@ -330,8 +330,14 @@ defmodule EMLXAxon.Qwen3.Model do
     {Nx.squeeze(token, axes: [0]), Tuple.to_list(kv_cache)}
   end
 
-  defp generalized_plan(%State{native: %{generalized_chunk: plan}}, _layers, _lm_head, _embed, _norm),
-    do: plan
+  defp generalized_plan(
+         %State{native: %{generalized_chunk: plan}},
+         _layers,
+         _lm_head,
+         _embed,
+         _norm
+       ),
+       do: plan
 
   defp generalized_plan(_state, layers, lm_head, embed_tokens, norm),
     do: Native.prepare_generalized_chunk(layers, lm_head, embed_tokens, norm)

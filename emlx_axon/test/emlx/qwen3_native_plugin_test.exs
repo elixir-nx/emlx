@@ -442,7 +442,15 @@ defmodule EMLXAxon.Qwen3NativePluginTest do
 
   test "prepared generalized plan uses packed refs for eager chunk calls" do
     fixture = dense_forward_fixture()
-    plan = Native.prepare_generalized_chunk([fixture.layer], fixture.lm_head, fixture.embed, fixture.norm)
+
+    plan =
+      Native.prepare_generalized_chunk(
+        [fixture.layer],
+        fixture.lm_head,
+        fixture.embed,
+        fixture.norm
+      )
+
     assert match?({:qwen3_generalized_chunk, [_], _, _, %{device: :gpu}}, plan)
 
     {tokens, _cache} =
@@ -738,8 +746,7 @@ defmodule EMLXAxon.Qwen3NativePluginTest do
 
   defp assert_generalized_plan(%Model.State{
          native: %{
-           generalized_chunk:
-             {:qwen3_generalized_chunk, [_layer], _head, descriptors, packed}
+           generalized_chunk: {:qwen3_generalized_chunk, [_layer], _head, descriptors, packed}
          }
        }) do
     assert descriptors != []

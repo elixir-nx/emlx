@@ -59,7 +59,8 @@ defmodule EMLXAxon.Native.Plugin do
   # flattening. Traced/defn paths must keep using call/5 + metadata/7.
   @doc false
   def call_refs(plugin, callback, device, refs, encoded_attrs, flat_templates)
-      when is_atom(device) and is_list(refs) and is_list(encoded_attrs) and is_list(flat_templates) do
+      when is_atom(device) and is_list(refs) and is_list(encoded_attrs) and
+             is_list(flat_templates) do
     {worker, effective_device} = EMLX.resolve_worker(device)
 
     refs =
