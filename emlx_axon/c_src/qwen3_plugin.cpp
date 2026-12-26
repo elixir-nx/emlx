@@ -1223,6 +1223,77 @@ bool v_forward_greedy_ids_chunk(const mlx::core::array &input_ids,
   }
 }
 
+bool v_forward_from_hidden_quantized(
+    const mlx::core::array &hidden, std::vector<LayerParamsQ> &layers,
+    std::vector<KVCache> &kv, const mlx::core::array &norm, const LinearWeight &lm_head,
+    int offset, double scale, int head_dim, double theta, double eps, bool return_token,
+    mlx::core::StreamOrDevice stream, mlx::core::array &primary_out,
+    std::vector<mlx::core::array> &k_out, std::vector<mlx::core::array> &v_out,
+    std::string &error) {
+  try {
+    if (layers.size() != kv.size()) {
+      error = "Qwen3 generalized forward layers and kv_cache length mismatch";
+      return false;
+    }
+    if (!check_rank3_positive(hidden, "hidden", error) ||
+        !check_non_negative(offset, "offset", error) ||
+        !check_positive(head_dim, "head_dim", error)) {
+      return false;
+    }
+
+    auto current = hidden;
+    k_out.clear();
+    v_out.clear();
+    k_out.reserve(layers.size());
+    v_out.reserve(layers.size());
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+      std::string layer_error;
+      if (!validate_generalized_layer(current, layers[i], kv[i], offset, head_dim,
+                                       layer_error)) {
+        error = layer_error;
+        return false;
+      }
+
+      mlx::core::array k_new = *kv[i].k;
+      mlx::core::array v_new = *kv[i].v;
+      current = layer_core_generalized(current, layers[i], kv[i], offset, (float)scale,
+                                        head_dim, (float)theta, (float)eps, stream, &k_new,
+                                        &v_new);
+      k_out.push_back(k_new);
+      v_out.push_back(v_new);
+    }
+
+    int B = current.shape(0);
+    int T = current.shape(1);
+    int H = current.shape(2);
+    if (!check_rank1_dim(norm, H, "norm", error) ||
+        !check_linear_weight_in(lm_head, H, "lm_head", error)) {
+      return false;
+    }
+
+    auto last = (T == 1) ? mlx::core::reshape(current, {B, H}, stream)
+                          : mlx::core::reshape(mlx::core::slice(current, to_shape({0, T - 1, 0}),
+                                                                 to_shape({B, T, H}), stream),
+                                                {B, H}, stream);
+
+    auto normed = mlx::core::fast::rms_norm(last, norm, (float)eps, stream);
+    auto logits = apply_linear(normed, lm_head, stream);
+    if (return_token) {
+      primary_out = mlx::core::argmax(logits, 1, false, stream);
+    } else {
+      primary_out = logits;
+    }
+    return true;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return false;
+  } catch (...) {
+    error = "Unknown error in qwen3 plugin forward_from_hidden_quantized";
+    return false;
+  }
+}
+
 bool v_forward_greedy_ids_chunk_quantized(
     const mlx::core::array &input_ids, const mlx::core::array &embed_tokens,
     std::vector<LayerParamsQ> &layers, std::vector<KVCache> &initial_kv,
@@ -1351,6 +1422,9 @@ inline constexpr char kLayerDenseName[] = "layer_dense";
 inline constexpr char kLayerGeneralizedName[] = "layer_generalized";
 inline constexpr char kFinalGreedyName[] = "final_greedy";
 inline constexpr char kForwardDenseName[] = "forward_greedy_dense";
+inline constexpr char kForwardGeneralizedName[] = "forward_generalized";
+inline constexpr char kForwardGreedyGeneralizedName[] =
+    "forward_greedy_generalized";
 inline constexpr char kChunkDenseName[] = "forward_greedy_chunk_dense";
 inline constexpr char kChunkGeneralizedName[] =
     "forward_greedy_chunk_generalized";
@@ -1551,6 +1625,97 @@ bool generalized_chunk_output_count(const std::vector<int64_t> &attrs,
     return false;
   }
   count = 1U + static_cast<uint32_t>(attrs[1]) * 2U;
+  return true;
+}
+
+bool generalized_forward_operand_count(const std::vector<int64_t> &attrs,
+                                       uint32_t &count,
+                                       std::string &error) {
+  // Schema: [1, layer_count, offset, scale, head_dim, theta, eps, desc_count | descs]
+  if (attrs.size() < 8 || attrs[0] != 1 || attrs[1] <= 0 ||
+      attrs[1] > kMaxLayerCount || attrs[7] != attrs[1] * 7 + 1 ||
+      attrs[7] > 1793 ||
+      attrs.size() != 8 + static_cast<uint64_t>(attrs[7]) *
+                            kLinearDescriptorWidth) {
+    error = "generalized forward attributes have an invalid schema";
+    return false;
+  }
+  size_t attr_index = 8;
+  uint32_t operand_index = 1;
+  for (int64_t layer = 0; layer < attrs[1]; ++layer) {
+    if (operand_index > UINT32_MAX - 6) {
+      error = "generalized forward operand count overflows";
+      return false;
+    }
+    operand_index += 6;
+    for (size_t projection = 0; projection < 7; ++projection) {
+      if (!validate_linear_descriptor(attrs, attr_index, operand_index, error))
+        return false;
+    }
+  }
+  ++operand_index;
+  if (!validate_linear_descriptor(attrs, attr_index, operand_index, error) ||
+      attr_index != attrs.size())
+    return false;
+  count = operand_index;
+  return true;
+}
+
+bool generalized_forward_output_count(const std::vector<int64_t> &attrs,
+                                      uint32_t &count,
+                                      std::string &error) {
+  uint32_t ignored_operands = 0;
+  if (!generalized_forward_operand_count(attrs, ignored_operands, error))
+    return false;
+  count = 1U + static_cast<uint32_t>(attrs[1]) * 2U;
+  return true;
+}
+
+bool parse_generalized_forward_layers(const emlx::plugin::call_t &call,
+                                      size_t layer_count, size_t attr_start,
+                                      uint32_t operand_start,
+                                      std::vector<LayerParamsQ> &layers,
+                                      std::vector<KVCache> &caches,
+                                      uint32_t &operand_index,
+                                      size_t &attr_index, std::string &error) {
+  layers.clear();
+  caches.clear();
+  layers.reserve(layer_count);
+  caches.reserve(layer_count);
+  attr_index = attr_start;
+  operand_index = operand_start;
+  for (size_t layer_index = 0; layer_index < layer_count; ++layer_index) {
+    LayerParamsQ layer;
+    layer.norm1 = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    layer.norm2 = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    layer.q_norm = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    layer.k_norm = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    auto *k_cache = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    auto *v_cache = const_cast<mlx::core::array *>(
+        &call.operands[operand_index++]);
+    if (!parse_linear_descriptor(call, attr_index, operand_index, layer.q_proj,
+                                 error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index, layer.k_proj,
+                                 error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index, layer.v_proj,
+                                 error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index, layer.o_proj,
+                                 error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index,
+                                 layer.gate_proj, error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index, layer.up_proj,
+                                 error) ||
+        !parse_linear_descriptor(call, attr_index, operand_index,
+                                 layer.down_proj, error))
+      return false;
+    layers.push_back(std::move(layer));
+    caches.push_back({k_cache, v_cache});
+  }
   return true;
 }
 
@@ -1936,6 +2101,74 @@ plugin_chunk_dense(const emlx::plugin::call_t &call,
 }
 
 std::optional<std::string>
+plugin_forward_generalized_common(const emlx::plugin::call_t &call,
+                                  std::vector<mlx::core::array> &outputs,
+                                  bool return_token, const char *name) {
+  std::string error;
+  uint32_t expected_operands = 0;
+  uint32_t expected_outputs = 0;
+  if (!generalized_forward_operand_count(call.attrs, expected_operands,
+                                         error) ||
+      !generalized_forward_output_count(call.attrs, expected_outputs, error) ||
+      call.operands.size() != expected_operands) {
+    if (error.empty())
+      error = std::string("qwen3/") + name + " has an invalid call contract";
+    return error;
+  }
+  int offset = 0;
+  int head_dim = 0;
+  if (!int32_attr(call, 2, "offset", offset, error) ||
+      !int32_attr(call, 4, "head_dim", head_dim, error))
+    return error;
+
+  const size_t layer_count = static_cast<size_t>(call.attrs[1]);
+  std::vector<LayerParamsQ> layers;
+  std::vector<KVCache> caches;
+  size_t attr_index = 0;
+  uint32_t operand_index = 0;
+  if (!parse_generalized_forward_layers(call, layer_count, 8, 1, layers, caches,
+                                        operand_index, attr_index, error))
+    return error;
+  auto &norm = call.operands[operand_index++];
+  LinearWeight lm_head;
+  if (!parse_linear_descriptor(call, attr_index, operand_index, lm_head,
+                               error))
+    return error;
+
+  mlx::core::array primary(0);
+  std::vector<mlx::core::array> keys;
+  std::vector<mlx::core::array> values;
+  if (!v_forward_from_hidden_quantized(
+          call.operands[0], layers, caches, norm, lm_head, offset,
+          f64_from_bits(call.attrs[3]), head_dim, f64_from_bits(call.attrs[5]),
+          f64_from_bits(call.attrs[6]), return_token, call.stream, primary,
+          keys, values, error))
+    return error;
+
+  outputs.reserve(expected_outputs);
+  outputs.push_back(std::move(primary));
+  for (size_t index = 0; index < keys.size(); ++index) {
+    outputs.push_back(std::move(keys[index]));
+    outputs.push_back(std::move(values[index]));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+plugin_forward_generalized(const emlx::plugin::call_t &call,
+                           std::vector<mlx::core::array> &outputs) {
+  return plugin_forward_generalized_common(call, outputs, false,
+                                           kForwardGeneralizedName);
+}
+
+std::optional<std::string>
+plugin_forward_greedy_generalized(const emlx::plugin::call_t &call,
+                                  std::vector<mlx::core::array> &outputs) {
+  return plugin_forward_generalized_common(call, outputs, true,
+                                           kForwardGreedyGeneralizedName);
+}
+
+std::optional<std::string>
 plugin_chunk_generalized(const emlx::plugin::call_t &call,
                          std::vector<mlx::core::array> &outputs) {
   std::string error;
@@ -1959,42 +2192,11 @@ plugin_chunk_generalized(const emlx::plugin::call_t &call,
   const size_t layer_count = static_cast<size_t>(call.attrs[1]);
   std::vector<LayerParamsQ> layers;
   std::vector<KVCache> caches;
-  layers.reserve(layer_count);
-  caches.reserve(layer_count);
-  size_t attr_index = 9;
-  uint32_t operand_index = 2;
-  for (size_t layer_index = 0; layer_index < layer_count; ++layer_index) {
-    LayerParamsQ layer;
-    layer.norm1 = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    layer.norm2 = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    layer.q_norm = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    layer.k_norm = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    auto *k_cache = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    auto *v_cache = const_cast<mlx::core::array *>(
-        &call.operands[operand_index++]);
-    if (!parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.q_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.k_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.v_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.o_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.gate_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.up_proj, error) ||
-        !parse_linear_descriptor(call, attr_index, operand_index,
-                                 layer.down_proj, error))
-      return error;
-    layers.push_back(std::move(layer));
-    caches.push_back({k_cache, v_cache});
-  }
+  size_t attr_index = 0;
+  uint32_t operand_index = 0;
+  if (!parse_generalized_forward_layers(call, layer_count, 9, 2, layers, caches,
+                                        operand_index, attr_index, error))
+    return error;
   auto &norm = call.operands[operand_index++];
   LinearWeight lm_head;
   if (!parse_linear_descriptor(call, attr_index, operand_index, lm_head,
@@ -2050,6 +2252,14 @@ struct PluginMetadata {
             {kForwardDenseName, 1, 1, 0,
              dense_forward_operand_count, 0, dense_forward_output_count,
              supported_devices, plugin_forward_dense},
+            {kForwardGeneralizedName, 1, 1, 0,
+             generalized_forward_operand_count, 0,
+             generalized_forward_output_count, supported_devices,
+             plugin_forward_generalized},
+            {kForwardGreedyGeneralizedName, 1, 1, 0,
+             generalized_forward_operand_count, 0,
+             generalized_forward_output_count, supported_devices,
+             plugin_forward_greedy_generalized},
             {kChunkDenseName, 1, 1, 0, dense_chunk_operand_count,
              0, dense_chunk_output_count, supported_devices,
              plugin_chunk_dense},
