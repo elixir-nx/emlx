@@ -144,6 +144,20 @@ defmodule EMLXAxon.PluginMetadataTest do
     assert Plugin.encode_attrs([1, 1.0, 2]) == [1, Expr.f64_bits(1.0), 2]
   end
 
+  test "call_refs dispatches with pre-resolved refs and flat templates" do
+    alias EMLXAxon.Native.Plugin
+
+    input = Nx.tensor([1.0, 2.0], backend: EMLX.Backend)
+    {device, ref} = EMLX.Backend.from_nx(input)
+    template = Nx.to_template(input)
+    attrs = Plugin.encode_attrs([2.0, 1.0])
+
+    [output] =
+      Plugin.call_refs("proof", "scale_add", device, [ref], attrs, [template])
+
+    assert_all_close(output, Nx.tensor([3.0, 5.0]))
+  end
+
   test "plugin wire rejects malformed and noncanonical fields" do
     wire = proof_wire()
     [instruction] = wire.instructions
