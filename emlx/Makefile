@@ -26,6 +26,16 @@ MLX_SRC_DIR = $(EMLX_CACHE_DIR)/mlx/src-$(MLX_VERSION)$(MLX_VARIANT)
 MLX_BUILD_DIR = $(EMLX_CACHE_DIR)/mlx/build-$(MLX_VERSION)$(MLX_VARIANT)
 MLX_INSTALL_DIR = $(MLX_DIR)
 
+LIBMLX_ENABLE_DEBUG ?= false
+LIBMLX_ENABLE_JIT ?= false
+
+EMLX_VARIANT_STAMP = $(PRIV_DIR)/.mlx_variant
+CURRENT_VARIANT = $(MLX_DIR)|$(MLX_VERSION)|$(MLX_VARIANT)|$(MLX_BUILD)|$(LIBMLX_ENABLE_DEBUG)|$(LIBMLX_ENABLE_JIT)|$(MACOSX_DEPLOYMENT_TARGET)
+PREVIOUS_VARIANT := $(shell cat "$(EMLX_VARIANT_STAMP)" 2>/dev/null)
+ifneq ($(PREVIOUS_VARIANT),$(CURRENT_VARIANT))
+VARIANT_REBUILD = force_variant_rebuild
+endif
+
 $(info LIBMLX_ENABLE_DEBUG=$(LIBMLX_ENABLE_DEBUG))
 # Build flags
 CFLAGS = -fPIC -I c_src -I$(call esc,$(ERTS_INCLUDE_DIR)) -I$(call esc,$(MLX_INCLUDE_DIR)) \
@@ -47,11 +57,13 @@ ifeq ($(UNAME_S),Darwin)
     MLX_SO ?= $(MLX_LIB_DIR)/libmlx.dylib
     LDFLAGS += -undefined dynamic_lookup -flat_namespace -rpath @loader_path/mlx/lib
     LDFLAGS += -framework Metal -framework Foundation -framework Accelerate
-    # Match the precompiled libmlx deployment target so ld does not warn about
-    # linking a newer minos dylib (mlx-build Darwin variants).
+    # Match the libmlx deployment target for both source builds and precompiled
+    # archives so CMake targets the requested macOS version and ld does not warn
+    # about linking a newer minos dylib.
     ifneq ($(MACOSX_DEPLOYMENT_TARGET),)
       CFLAGS += -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
       LDFLAGS += -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+      CMAKE_EXTRA_FLAGS += -D CMAKE_OSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET)
     endif
 		MAKE_DEFAULT_JOBS = $(shell sysctl -n hw.ncpu)
 else
@@ -108,6 +120,7 @@ $(call esc,$(MLX_SO)): $(call esc,$(MLX_SRC_DIR))
 			-D MLX_METAL_DEBUG=$(LIBMLX_ENABLE_DEBUG) \
 			-D MLX_METAL_JIT=$(LIBMLX_ENABLE_JIT) \
 			-D BUILD_SHARED_LIBS=ON \
+			$(CMAKE_EXTRA_FLAGS) \
 			. && \
 		cmake --build "$(MLX_BUILD_DIR)" --config "$(CMAKE_BUILD_TYPE)" -j$(MAKE_JOBS) && \
 		cmake --install "$(MLX_BUILD_DIR)" --config "$(CMAKE_BUILD_TYPE)" && \
@@ -116,7 +129,8 @@ $(call esc,$(MLX_SO)): $(call esc,$(MLX_SRC_DIR))
 		fi ; \
 	fi
 
-$(call esc,$(EMLX_SO)): $(call esc,$(PRIV_DIR)) $(call esc,$(MLX_SO)) $(call esc,$(EMLX_PLUGIN_ABI_HEADER)) $(OBJECTS)
+$(call esc,$(EMLX_SO)): $(call esc,$(PRIV_DIR)) $(call esc,$(MLX_SO)) $(call esc,$(EMLX_PLUGIN_ABI_HEADER)) $(OBJECTS) $(VARIANT_REBUILD)
+	@ rm -rf "$(EMLX_LIB_DIR)" "$(EMLX_INCLUDE_DIR)"
 	@ echo "Copying MLX library to $(EMLX_LIB_DIR)"
 	@ mkdir -p "$(EMLX_LIB_DIR)"
 	@ cp -a "$(MLX_LIB_DIR)"/* "$(EMLX_LIB_DIR)"
@@ -124,9 +138,10 @@ $(call esc,$(EMLX_SO)): $(call esc,$(PRIV_DIR)) $(call esc,$(MLX_SO)) $(call esc
 	@ mkdir -p "$(EMLX_INCLUDE_DIR)"
 	@ cp -a "$(MLX_INCLUDE_DIR)"/* "$(EMLX_INCLUDE_DIR)"
 	$(CXX) $(OBJECTS) -o "$(EMLX_SO)" $(LDFLAGS)
+	@ printf '%s\n' "$(CURRENT_VARIANT)" > "$(EMLX_VARIANT_STAMP)"
 
 clean:
 	rm -rf "$(PRIV_DIR)"
 	rm -rf "$(BUILD_DIR)"
 
-.PHONY: all clean
+.PHONY: all clean force_variant_rebuild
