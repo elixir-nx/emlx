@@ -364,6 +364,11 @@ defmodule EMLXAxon.Qwen3.Native do
 
   @doc false
   def prepare_generalized_chunk(layers, lm_head) when is_list(layers) do
+    prepare_generalized_chunk(layers, lm_head, nil, nil)
+  end
+
+  @doc false
+  def prepare_generalized_chunk(layers, lm_head, embed_tokens, norm) when is_list(layers) do
     {prepared_layers, descriptors, next_operand} =
       Enum.reduce(layers, {[], [], 2}, fn layer, {segments, descriptors, operand_index} ->
         {norm1, norm2, q_norm, k_norm, q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj,
@@ -385,8 +390,33 @@ defmodule EMLXAxon.Qwen3.Native do
     {lm_head_operands, lm_head_descriptor, _next_operand} =
       prepare_linear_segment([prepare_linear(lm_head, true)], next_operand + 1)
 
-    {:qwen3_generalized_chunk, Enum.reverse(prepared_layers), lm_head_operands,
-     descriptors ++ lm_head_descriptor}
+    prepared_layers = Enum.reverse(prepared_layers)
+    descriptors = descriptors ++ lm_head_descriptor
+
+    packed =
+      if packable_generalized_plan?(prepared_layers, lm_head_operands, embed_tokens, norm) do
+        pack_generalized_plan(
+          prepared_layers,
+          lm_head_operands,
+          descriptors,
+          embed_tokens,
+          norm,
+          lm_head
+        )
+      else
+        nil
+      end
+
+    {:qwen3_generalized_chunk, prepared_layers, lm_head_operands, descriptors, packed}
+  end
+
+  defp packable_generalized_plan?(prepared_layers, lm_head_operands, embed_tokens, norm) do
+    tensors =
+      Enum.flat_map(prepared_layers, fn {fixed, linear} -> fixed ++ linear end) ++
+        lm_head_operands ++ Enum.reject([embed_tokens, norm], &is_nil/1)
+
+    tensors != [] and not Plugin.traced?(tensors) and
+      Enum.all?(tensors, &match?(%Nx.Tensor{data: %EMLX.Backend{}}, &1))
   end
 
   @doc false
@@ -406,31 +436,166 @@ defmodule EMLXAxon.Qwen3.Native do
                ) do
     validate_chunk_input!(input_ids, kv_cache, offset, count)
 
-    {operands, descriptors, cache_templates, layer_count} =
-      flatten_generalized_chunk(layers, kv_cache, input_ids, embed_tokens, norm, lm_head)
+    case maybe_packed_chunk_call(
+           input_ids,
+           embed_tokens,
+           layers,
+           kv_cache,
+           norm,
+           offset,
+           count,
+           scale,
+           head_dim,
+           theta,
+           eps
+         ) do
+      {:ok, outputs, layer_count} ->
+        unpack_forward_outputs(outputs, layer_count)
 
-    templates = [Nx.template({count}, {:u, 32}) | cache_templates]
+      :trace ->
+        {operands, descriptors, cache_templates, layer_count} =
+          flatten_generalized_chunk(layers, kv_cache, input_ids, embed_tokens, norm, lm_head)
 
-    outputs =
-      flat_multi_operation(
-        "forward_greedy_chunk_generalized",
-        operands,
-        [
-          1,
-          layer_count,
-          offset,
-          count,
-          scale,
-          head_dim,
-          theta,
-          eps,
-          layer_count * 7 + 1
-          | descriptors
-        ],
-        templates
-      )
+        templates = [Nx.template({count}, {:u, 32}) | cache_templates]
 
-    unpack_forward_outputs(outputs, layer_count)
+        outputs =
+          flat_multi_operation(
+            "forward_greedy_chunk_generalized",
+            operands,
+            [
+              1,
+              layer_count,
+              offset,
+              count,
+              scale,
+              head_dim,
+              theta,
+              eps,
+              layer_count * 7 + 1
+              | descriptors
+            ],
+            templates
+          )
+
+        unpack_forward_outputs(outputs, layer_count)
+    end
+  end
+
+  @doc false
+  deftransform forward_generalized(
+                 hidden,
+                 layers,
+                 kv_cache,
+                 norm,
+                 lm_head,
+                 offset,
+                 scale,
+                 head_dim,
+                 theta,
+                 eps
+               ) do
+    case maybe_packed_forward_call(
+           "forward_generalized",
+           hidden,
+           layers,
+           kv_cache,
+           norm,
+           lm_head,
+           offset,
+           scale,
+           head_dim,
+           theta,
+           eps,
+           :logits
+         ) do
+      {:ok, outputs, layer_count} ->
+        unpack_forward_outputs(outputs, layer_count)
+
+      :trace ->
+        {operands, descriptors, cache_templates, layer_count, logits_template} =
+          flatten_generalized_forward(layers, kv_cache, hidden, norm, lm_head)
+
+        templates = [logits_template | cache_templates]
+
+        outputs =
+          flat_multi_operation(
+            "forward_generalized",
+            operands,
+            [
+              1,
+              layer_count,
+              offset,
+              scale,
+              head_dim,
+              theta,
+              eps,
+              layer_count * 7 + 1
+              | descriptors
+            ],
+            templates
+          )
+
+        unpack_forward_outputs(outputs, layer_count)
+    end
+  end
+
+  @doc false
+  deftransform forward_greedy_generalized(
+                 hidden,
+                 layers,
+                 kv_cache,
+                 norm,
+                 lm_head,
+                 offset,
+                 scale,
+                 head_dim,
+                 theta,
+                 eps
+               ) do
+    case maybe_packed_forward_call(
+           "forward_greedy_generalized",
+           hidden,
+           layers,
+           kv_cache,
+           norm,
+           lm_head,
+           offset,
+           scale,
+           head_dim,
+           theta,
+           eps,
+           :token
+         ) do
+      {:ok, outputs, layer_count} ->
+        unpack_forward_outputs(outputs, layer_count)
+
+      :trace ->
+        {operands, descriptors, cache_templates, layer_count, _logits_template} =
+          flatten_generalized_forward(layers, kv_cache, hidden, norm, lm_head)
+
+        {batch, _tokens, _hidden} = Nx.shape(hidden)
+        templates = [Nx.template({batch}, {:u, 32}) | cache_templates]
+
+        outputs =
+          flat_multi_operation(
+            "forward_greedy_generalized",
+            operands,
+            [
+              1,
+              layer_count,
+              offset,
+              scale,
+              head_dim,
+              theta,
+              eps,
+              layer_count * 7 + 1
+              | descriptors
+            ],
+            templates
+          )
+
+        unpack_forward_outputs(outputs, layer_count)
+    end
   end
 
   @doc false
@@ -466,7 +631,7 @@ defmodule EMLXAxon.Qwen3.Native do
 
       unsupported_gradient(fused, tensors, callback)
     else
-      operation_callback(List.to_tuple(tensors),
+      operation_callback(tensors,
         callback: callback,
         attrs: attrs,
         templates: [template],
@@ -501,7 +666,7 @@ defmodule EMLXAxon.Qwen3.Native do
 
       unsupported_gradient(fused, tensors, callback)
     else
-      operation_callback(List.to_tuple(tensors),
+      operation_callback(tensors,
         callback: callback,
         attrs: attrs,
         templates: flat_templates,
@@ -511,17 +676,30 @@ defmodule EMLXAxon.Qwen3.Native do
   end
 
   defp flat_multi_operation(callback, tensors, attrs, templates) do
-    multi_operation(callback, tensors, attrs, List.to_tuple(templates))
-    |> Tuple.to_list()
+    if Plugin.traced?(tensors) do
+      multi_operation(callback, tensors, attrs, List.to_tuple(templates))
+      |> Tuple.to_list()
+    else
+      operation_callback(tensors,
+        callback: callback,
+        attrs: attrs,
+        templates: templates,
+        composite: :list
+      )
+    end
   end
 
   @doc false
-  def operation_callback(operands, opts) do
+  def operation_callback(operands, opts) when is_tuple(operands) do
+    operation_callback(Tuple.to_list(operands), opts)
+  end
+
+  def operation_callback(operands, opts) when is_list(operands) do
     outputs =
       Plugin.call(
         "qwen3",
         opts[:callback],
-        Tuple.to_list(operands),
+        operands,
         opts[:attrs],
         opts[:templates]
       )
@@ -529,6 +707,7 @@ defmodule EMLXAxon.Qwen3.Native do
     case opts[:composite] do
       :single -> hd(outputs)
       :tuple -> List.to_tuple(outputs)
+      :list -> outputs
     end
   end
 
@@ -590,6 +769,24 @@ defmodule EMLXAxon.Qwen3.Native do
          input_ids,
          embed_tokens,
          norm,
+         lm_head
+       ) do
+    flatten_generalized_chunk(
+      {:qwen3_generalized_chunk, prepared_layers, lm_head_operands, descriptors, nil},
+      kv_cache,
+      input_ids,
+      embed_tokens,
+      norm,
+      lm_head
+    )
+  end
+
+  defp flatten_generalized_chunk(
+         {:qwen3_generalized_chunk, prepared_layers, lm_head_operands, descriptors, _packed},
+         kv_cache,
+         input_ids,
+         embed_tokens,
+         norm,
          _lm_head
        ) do
     unless length(prepared_layers) == length(kv_cache) and prepared_layers != [] do
@@ -632,6 +829,57 @@ defmodule EMLXAxon.Qwen3.Native do
     {operands, descriptors, cache_templates, layer_count}
   end
 
+  defp flatten_generalized_forward(
+         {:qwen3_generalized_chunk, prepared_layers, lm_head_operands, descriptors, packed},
+         kv_cache,
+         hidden,
+         norm,
+         lm_head
+       ) do
+    unless length(prepared_layers) == length(kv_cache) and prepared_layers != [] do
+      raise ArgumentError,
+            "Qwen3 layers and KV cache must have the same nonzero length, got " <>
+              "#{length(prepared_layers)} prepared layers and #{length(kv_cache)} caches"
+    end
+
+    {layer_segments, cache_templates} =
+      Enum.zip_with(prepared_layers, kv_cache, fn {fixed, linear_operands}, cache ->
+        {k_cache, v_cache} = cache_tensors!(cache)
+
+        {[fixed, [k_cache, v_cache], linear_operands],
+         [Nx.to_template(k_cache), Nx.to_template(v_cache)]}
+      end)
+      |> Enum.unzip()
+
+    operands = List.flatten([[hidden], layer_segments, [norm], lm_head_operands])
+    {batch, _tokens, _hidden} = Nx.shape(hidden)
+
+    forward_descriptors =
+      case packed do
+        %{forward_descriptors: descs} -> descs
+        _other -> shift_linear_descriptors(descriptors, -1)
+      end
+
+    logits_template =
+      case packed do
+        %{vocab_size: vocab, logits_type: type} ->
+          Nx.template({batch, vocab}, type)
+
+        _other ->
+          vocab = linear_out_features(lm_head)
+          Nx.template({batch, vocab}, logits_output_type(hidden, lm_head))
+      end
+
+    {operands, forward_descriptors, List.flatten(cache_templates), length(prepared_layers),
+     logits_template}
+  end
+
+  defp flatten_generalized_forward(layers, kv_cache, hidden, norm, lm_head)
+       when is_list(layers) do
+    plan = prepare_generalized_chunk(layers, lm_head, nil, norm)
+    flatten_generalized_forward(plan, kv_cache, hidden, norm, lm_head)
+  end
+
   defp prepare_linear_segment(linears, operand_index) do
     Enum.reduce(linears, {[], [], operand_index}, fn
       {physical, group_size, bits, mode, quantized?, transpose}, {operands, descriptors, index} ->
@@ -652,6 +900,291 @@ defmodule EMLXAxon.Qwen3.Native do
 
         {operands ++ physical, descriptors ++ descriptor, index + physical_count}
     end)
+  end
+
+  defp pack_generalized_plan(
+         prepared_layers,
+         lm_head_operands,
+         descriptors,
+         embed_tokens,
+         norm,
+         lm_head
+       ) do
+    layer_packs =
+      Enum.map(prepared_layers, fn {fixed, linear_operands} ->
+        %{
+          fixed_refs: Enum.map(fixed, &tensor_ref!/1),
+          linear_refs: Enum.map(linear_operands, &tensor_ref!/1)
+        }
+      end)
+
+    device =
+      case layer_packs do
+        [%{fixed_refs: [{device, _} | _]} | _] -> device
+        _other -> raise ArgumentError, "Qwen3 generalized plan has no layer tensors"
+      end
+
+    %{
+      device: device,
+      layer_packs: layer_packs,
+      lm_head_refs: Enum.map(lm_head_operands, &tensor_ref!/1),
+      # Chunk layout starts at operand 2 (input_ids, embed); forward at 1 (hidden).
+      descriptors: descriptors,
+      forward_descriptors: shift_linear_descriptors(descriptors, -1),
+      embed_ref: if(embed_tokens, do: tensor_ref!(embed_tokens)),
+      norm_ref: if(norm, do: tensor_ref!(norm)),
+      vocab_size: linear_out_features(lm_head),
+      # Match MLX quantized_matmul promotion from the activation dtype (norm/embed)
+      # plus lm_head scales/biases — not the packed uint weight dtype.
+      logits_type:
+        logits_output_type(
+          norm || embed_tokens || List.first(lm_head_operands) || lm_head,
+          lm_head
+        )
+    }
+  end
+
+  defp shift_linear_descriptors(descriptors, delta) do
+    descriptors
+    |> Enum.chunk_every(8)
+    |> Enum.flat_map(fn
+      [kind, weight_index, scales_index, biases_index, group_size, bits, mode, transpose] ->
+        [
+          kind,
+          weight_index + delta,
+          shift_operand_index(scales_index, delta),
+          shift_operand_index(biases_index, delta),
+          group_size,
+          bits,
+          mode,
+          transpose
+        ]
+
+      _other ->
+        raise ArgumentError, "invalid generalized Qwen3 linear descriptor width"
+    end)
+  end
+
+  defp shift_operand_index(-1, _delta), do: -1
+  defp shift_operand_index(index, delta) when is_integer(index), do: index + delta
+
+  defp maybe_packed_chunk_call(
+         input_ids,
+         embed_tokens,
+         {:qwen3_generalized_chunk, _layers, _lm, _desc, %{device: device} = packed},
+         kv_cache,
+         norm,
+         offset,
+         count,
+         scale,
+         head_dim,
+         theta,
+         eps
+       ) do
+    probe = [input_ids, embed_tokens, norm | Enum.flat_map(kv_cache, &Tuple.to_list/1)]
+
+    if Plugin.traced?(probe) do
+      :trace
+    else
+      {refs, cache_templates, layer_count} =
+        assemble_chunk_refs(packed, input_ids, embed_tokens, kv_cache, norm)
+
+      encoded_attrs =
+        Plugin.encode_attrs([
+          1,
+          layer_count,
+          offset,
+          count,
+          scale,
+          head_dim,
+          theta,
+          eps,
+          layer_count * 7 + 1
+          | packed.descriptors
+        ])
+
+      templates = [Nx.template({count}, {:u, 32}) | cache_templates]
+
+      outputs =
+        Plugin.call_refs(
+          "qwen3",
+          "forward_greedy_chunk_generalized",
+          device,
+          refs,
+          encoded_attrs,
+          templates
+        )
+
+      {:ok, outputs, layer_count}
+    end
+  end
+
+  defp maybe_packed_chunk_call(_, _, _, _, _, _, _, _, _, _, _), do: :trace
+
+  defp maybe_packed_forward_call(
+         callback,
+         hidden,
+         {:qwen3_generalized_chunk, _layers, _lm, _desc, %{device: device} = packed},
+         kv_cache,
+         norm,
+         _lm_head,
+         offset,
+         scale,
+         head_dim,
+         theta,
+         eps,
+         primary
+       ) do
+    probe = [hidden, norm | Enum.flat_map(kv_cache, &Tuple.to_list/1)]
+
+    if Plugin.traced?(probe) do
+      :trace
+    else
+      {refs, cache_templates, layer_count} = assemble_forward_refs(packed, hidden, kv_cache, norm)
+      {batch, _tokens, _hidden} = Nx.shape(hidden)
+
+      primary_template =
+        case primary do
+          :token ->
+            Nx.template({batch}, {:u, 32})
+
+          :logits ->
+            Nx.template({batch, packed.vocab_size}, packed.logits_type)
+        end
+
+      encoded_attrs =
+        Plugin.encode_attrs([
+          1,
+          layer_count,
+          offset,
+          scale,
+          head_dim,
+          theta,
+          eps,
+          layer_count * 7 + 1
+          | packed.forward_descriptors
+        ])
+
+      templates = [primary_template | cache_templates]
+
+      outputs =
+        Plugin.call_refs(
+          "qwen3",
+          callback,
+          device,
+          refs,
+          encoded_attrs,
+          templates
+        )
+
+      {:ok, outputs, layer_count}
+    end
+  end
+
+  defp maybe_packed_forward_call(_, _, _, _, _, _, _, _, _, _, _, _), do: :trace
+
+  defp assemble_chunk_refs(packed, input_ids, embed_tokens, kv_cache, norm) do
+    embed_ref = packed.embed_ref || tensor_ref!(embed_tokens)
+    norm_ref = packed.norm_ref || tensor_ref!(norm)
+    {input_device, input_ref} = tensor_ref!(input_ids)
+
+    unless input_device == packed.device do
+      raise ArgumentError, "plugin operands must use one EMLX device"
+    end
+
+    {layer_refs, cache_templates} =
+      Enum.zip_with(packed.layer_packs, kv_cache, fn layer_pack, cache ->
+        {k_cache, v_cache} = cache_tensors!(cache)
+        {k_device, k_ref} = tensor_ref!(k_cache)
+        {v_device, v_ref} = tensor_ref!(v_cache)
+
+        unless k_device == packed.device and v_device == packed.device do
+          raise ArgumentError, "plugin operands must use one EMLX device"
+        end
+
+        refs =
+          Enum.map(layer_pack.fixed_refs, &elem(&1, 1)) ++
+            [k_ref, v_ref] ++ Enum.map(layer_pack.linear_refs, &elem(&1, 1))
+
+        {refs, [Nx.to_template(k_cache), Nx.to_template(v_cache)]}
+      end)
+      |> Enum.unzip()
+
+    refs =
+      [input_ref, elem(embed_ref, 1)] ++
+        List.flatten(layer_refs) ++
+        [elem(norm_ref, 1) | Enum.map(packed.lm_head_refs, &elem(&1, 1))]
+
+    {refs, List.flatten(cache_templates), length(packed.layer_packs)}
+  end
+
+  defp assemble_forward_refs(packed, hidden, kv_cache, norm) do
+    norm_ref = packed.norm_ref || tensor_ref!(norm)
+    {hidden_device, hidden_ref} = tensor_ref!(hidden)
+
+    unless hidden_device == packed.device do
+      raise ArgumentError, "plugin operands must use one EMLX device"
+    end
+
+    {layer_refs, cache_templates} =
+      Enum.zip_with(packed.layer_packs, kv_cache, fn layer_pack, cache ->
+        {k_cache, v_cache} = cache_tensors!(cache)
+        {k_device, k_ref} = tensor_ref!(k_cache)
+        {v_device, v_ref} = tensor_ref!(v_cache)
+
+        unless k_device == packed.device and v_device == packed.device do
+          raise ArgumentError, "plugin operands must use one EMLX device"
+        end
+
+        refs =
+          Enum.map(layer_pack.fixed_refs, &elem(&1, 1)) ++
+            [k_ref, v_ref] ++ Enum.map(layer_pack.linear_refs, &elem(&1, 1))
+
+        {refs, [Nx.to_template(k_cache), Nx.to_template(v_cache)]}
+      end)
+      |> Enum.unzip()
+
+    refs =
+      [hidden_ref] ++
+        List.flatten(layer_refs) ++
+        [elem(norm_ref, 1) | Enum.map(packed.lm_head_refs, &elem(&1, 1))]
+
+    {refs, List.flatten(cache_templates), length(packed.layer_packs)}
+  end
+
+  defp tensor_ref!(%Nx.Tensor{data: %EMLX.Backend{ref: {device, ref}}})
+       when is_atom(device) and is_reference(ref),
+       do: {device, ref}
+
+  defp tensor_ref!(other) do
+    case EMLX.Backend.from_nx(other) do
+      {device, ref} when is_atom(device) and is_reference(ref) -> {device, ref}
+    end
+  end
+
+  defp linear_out_features(%Nx.Tensor{
+         data: %EMLX.Backend{
+           quantization_config: %EMLX.Quantization.Config{scales: scales}
+         }
+       }),
+       do: elem(Nx.shape(scales), 0)
+
+  defp linear_out_features(%Nx.Tensor{} = tensor), do: elem(Nx.shape(tensor), 0)
+
+  # MLX quantized_matmul in the plugin returns float32 even when scales are bf16;
+  # the Elixir Nx.dot quantized path may keep bf16. Advertise the plugin dtype.
+  defp logits_output_type(_hidden_or_weight, %Nx.Tensor{
+         data: %EMLX.Backend{quantization_config: %EMLX.Quantization.Config{}}
+       }),
+       do: {:f, 32}
+
+  defp logits_output_type(_hidden_or_weight, %Nx.Tensor{
+         data: %Nx.Defn.Expr{op: :metadata, args: [_inner, %{__EMLX_QUANT__: %{}}]}
+       }),
+       do: {:f, 32}
+
+  defp logits_output_type(hidden_or_weight, %Nx.Tensor{} = lm_head) do
+    mlx_merge_type(Nx.type(hidden_or_weight), Nx.type(lm_head))
   end
 
   defp flatten_dense_layers(first, layers, kv_cache, norm, lm_head) do

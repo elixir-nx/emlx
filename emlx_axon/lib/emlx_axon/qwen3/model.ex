@@ -44,7 +44,13 @@ defmodule EMLXAxon.Qwen3.Model do
       %{
         state
         | native: %{
-            generalized_chunk: Native.prepare_generalized_chunk(state.layers, state.lm_head)
+            generalized_chunk:
+              Native.prepare_generalized_chunk(
+                state.layers,
+                state.lm_head,
+                state.embed_tokens,
+                state.norm
+              )
           }
       }
     end
@@ -128,55 +134,65 @@ defmodule EMLXAxon.Qwen3.Model do
   same list with updated slices.
   """
   def forward(input_ids, kv_cache, current_len, %State{} = state) do
-    {hidden, kv_cache_updated} = forward_hidden(input_ids, kv_cache, current_len, state)
+    if native_forward_generalized?(state) do
+      forward_native_generalized(input_ids, kv_cache, current_len, state)
+    else
+      {hidden, kv_cache_updated} = forward_hidden(input_ids, kv_cache, current_len, state)
 
-    %State{norm: norm, lm_head: lm_head, config: cfg} = state
-    logits = final_logits(hidden, input_ids, norm, lm_head, cfg)
+      %State{norm: norm, lm_head: lm_head, config: cfg} = state
+      logits = final_logits(hidden, input_ids, norm, lm_head, cfg)
 
-    {logits, kv_cache_updated}
+      {logits, kv_cache_updated}
+    end
   end
 
   @doc """
   Full forward pass for greedy generation.
 
-  This returns the selected token id tensor directly and is only used for the
-  dense native greedy path. Samplers other than greedy still use `forward/4` so
-  they can inspect logits.
+  Dense and generalized (quantized/mixed) native paths return the selected token
+  id tensor directly. Samplers other than greedy still use `forward/4` so they
+  can inspect logits.
   """
   @type kv_cache :: [{Nx.Tensor.t() | EMLX.tensor_ref(), Nx.Tensor.t() | EMLX.tensor_ref()}]
 
   def forward_greedy(input_ids, kv_cache, current_len, %State{} = state) do
-    if native_forward_greedy?(state) do
-      forward_native_greedy(input_ids, kv_cache, current_len, state)
-    else
-      {hidden, kv_cache_updated} = forward_hidden(input_ids, kv_cache, current_len, state)
+    cond do
+      native_forward_greedy?(state) ->
+        forward_native_greedy(input_ids, kv_cache, current_len, state)
 
-      %State{norm: norm, lm_head: lm_head, config: cfg} = state
-      token = final_greedy(hidden, input_ids, norm, lm_head, cfg)
+      native_forward_generalized?(state) ->
+        forward_native_greedy_generalized(input_ids, kv_cache, current_len, state)
 
-      {token, kv_cache_updated}
+      true ->
+        {hidden, kv_cache_updated} = forward_hidden(input_ids, kv_cache, current_len, state)
+
+        %State{norm: norm, lm_head: lm_head, config: cfg} = state
+        token = final_greedy(hidden, input_ids, norm, lm_head, cfg)
+
+        {token, kv_cache_updated}
     end
   end
 
   defp forward_greedy_token_id(input_ids, kv_cache, current_len, %State{} = state) do
-    if native_forward_greedy?(state) do
-      forward_native_greedy_token_id(input_ids, kv_cache, current_len, state)
-    else
-      {token, kv_cache} = forward_greedy(input_ids, kv_cache, current_len, state)
-      {Nx.to_number(token), kv_cache}
-    end
+    {token, kv_cache} = forward_greedy(input_ids, kv_cache, current_len, state)
+    {Nx.to_number(token), kv_cache}
   end
 
   @doc """
   Greedy decode from one host token id.
 
-  Native dense Qwen3 builds the next input directly on the model device,
-  avoiding a CPU tensor and backend transfer for every decode step. Other
-  states fall back to the regular tensor based path.
+  Native dense and generalized Qwen3 build the next input on the model device,
+  avoiding a CPU tensor and backend transfer for every decode step when possible.
   """
   def forward_greedy_decode_token_id(token_id, kv_cache, current_len, %State{} = state) do
-    if native_forward_greedy?(state) do
-      forward_native_greedy_decode_token_id(token_id, kv_cache, current_len, state)
+    if native_forward_greedy?(state) or native_forward_generalized?(state) do
+      input_ids =
+        Nx.tensor([[token_id]],
+          type: :s64,
+          backend: backend_from_tensor(state.embed_tokens)
+        )
+
+      forward_greedy_token_id(input_ids, kv_cache, current_len, state)
     else
       input_ids = Nx.tensor([[token_id]], type: :s64, backend: Nx.BinaryBackend)
       forward_greedy_token_id(input_ids, kv_cache, current_len, state)
@@ -235,6 +251,11 @@ defmodule EMLXAxon.Qwen3.Model do
   defp native_forward_greedy?(%State{config: cfg, lm_head: lm_head}),
     do: cfg[:dense_layers?] == true and not EMLX.Quantization.quantized?(lm_head)
 
+  # Quantized/mixed states use the prepared generalized plan for single-call
+  # forward and greedy. Dense-only states keep the dense native callbacks.
+  defp native_forward_generalized?(%State{} = state),
+    do: not native_forward_greedy?(state)
+
   defp forward_native_greedy(input_ids, kv_cache, current_len, %State{} = state) do
     %State{embed_tokens: embed_tokens, layers: layers, norm: norm, lm_head: lm_head, config: cfg} =
       state
@@ -259,20 +280,67 @@ defmodule EMLXAxon.Qwen3.Model do
     {Nx.squeeze(token, axes: [0]), Tuple.to_list(kv_cache)}
   end
 
-  defp forward_native_greedy_token_id(input_ids, kv_cache, current_len, %State{} = state) do
-    {token, kv_cache} = forward_native_greedy(input_ids, kv_cache, current_len, state)
-    {Nx.to_number(token), kv_cache}
-  end
+  defp forward_native_generalized(input_ids, kv_cache, current_len, %State{} = state) do
+    %State{embed_tokens: embed_tokens, layers: layers, norm: norm, lm_head: lm_head, config: cfg} =
+      state
 
-  defp forward_native_greedy_decode_token_id(token_id, kv_cache, current_len, %State{} = state) do
-    input_ids =
-      Nx.tensor([[token_id]],
-        type: :s64,
-        backend: backend_from_tensor(state.embed_tokens)
+    {head_dim, scale, theta, eps} = dense_layer_ctx(cfg)
+    hidden = input_ids |> input_ids_tensor(embed_tokens) |> embed_input(embed_tokens)
+    plan = generalized_plan(state, layers, lm_head, embed_tokens, norm)
+
+    {logits, kv_cache} =
+      Native.forward_generalized(
+        hidden,
+        plan,
+        kv_cache,
+        norm,
+        lm_head,
+        current_len,
+        scale,
+        head_dim,
+        theta,
+        eps
       )
 
-    forward_native_greedy_token_id(input_ids, kv_cache, current_len, state)
+    {logits, Tuple.to_list(kv_cache)}
   end
+
+  defp forward_native_greedy_generalized(input_ids, kv_cache, current_len, %State{} = state) do
+    %State{embed_tokens: embed_tokens, layers: layers, norm: norm, lm_head: lm_head, config: cfg} =
+      state
+
+    {head_dim, scale, theta, eps} = dense_layer_ctx(cfg)
+    hidden = input_ids |> input_ids_tensor(embed_tokens) |> embed_input(embed_tokens)
+    plan = generalized_plan(state, layers, lm_head, embed_tokens, norm)
+
+    {token, kv_cache} =
+      Native.forward_greedy_generalized(
+        hidden,
+        plan,
+        kv_cache,
+        norm,
+        lm_head,
+        current_len,
+        scale,
+        head_dim,
+        theta,
+        eps
+      )
+
+    {Nx.squeeze(token, axes: [0]), Tuple.to_list(kv_cache)}
+  end
+
+  defp generalized_plan(
+         %State{native: %{generalized_chunk: plan}},
+         _layers,
+         _lm_head,
+         _embed,
+         _norm
+       ),
+       do: plan
+
+  defp generalized_plan(_state, layers, lm_head, embed_tokens, norm),
+    do: Native.prepare_generalized_chunk(layers, lm_head, embed_tokens, norm)
 
   defp forward_native_greedy_chunk(input_ids, kv_cache, current_len, count, %State{} = state) do
     %State{embed_tokens: embed_tokens, layers: layers, norm: norm, lm_head: lm_head, config: cfg} =
@@ -298,11 +366,7 @@ defmodule EMLXAxon.Qwen3.Model do
           eps
         )
       else
-        plan =
-          case state.native do
-            %{generalized_chunk: plan} -> plan
-            _other -> Native.prepare_generalized_chunk(layers, lm_head)
-          end
+        plan = generalized_plan(state, layers, lm_head, embed_tokens, norm)
 
         Native.forward_greedy_chunk_generalized(
           input_ids,

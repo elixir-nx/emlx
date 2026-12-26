@@ -97,6 +97,36 @@ defmodule EMLXAxon.Qwen3NativePluginTest do
     )
   end
 
+  defn compiled_forward_generalized(hidden, layer, k_cache, v_cache, norm, lm_head) do
+    Native.forward_generalized(
+      hidden,
+      [layer],
+      [{k_cache, v_cache}],
+      norm,
+      lm_head,
+      0,
+      0.7071067811865475,
+      2,
+      10_000.0,
+      1.0e-6
+    )
+  end
+
+  defn compiled_forward_greedy_generalized(hidden, layer, k_cache, v_cache, norm, lm_head) do
+    Native.forward_greedy_generalized(
+      hidden,
+      [layer],
+      [{k_cache, v_cache}],
+      norm,
+      lm_head,
+      0,
+      0.7071067811865475,
+      2,
+      10_000.0,
+      1.0e-6
+    )
+  end
+
   test "dense MLP matches an Nx reference eagerly and under EMLX compilation" do
     hidden = emlx_tensor([[[0.2, -0.4, 0.8, 0.1], [0.5, 0.3, -0.2, 0.7]]])
     norm = emlx_tensor([1.0, 0.8, 1.2, 0.9])
@@ -310,6 +340,136 @@ defmodule EMLXAxon.Qwen3NativePluginTest do
 
       assert_forward_close(compiled, eager, {3})
     end
+  end
+
+  test "generalized forward and greedy match layer walk and compile" do
+    fixture = dense_forward_fixture()
+    layers = [fixture.layer]
+    cache = [{fixture.k_cache, fixture.v_cache}]
+
+    {layer_out, k1, v1} =
+      Native.layer_dense(
+        fixture.hidden,
+        elem(fixture.layer, 0),
+        elem(fixture.layer, 4),
+        elem(fixture.layer, 5),
+        elem(fixture.layer, 6),
+        elem(fixture.layer, 7),
+        elem(fixture.layer, 2),
+        elem(fixture.layer, 3),
+        fixture.k_cache,
+        fixture.v_cache,
+        elem(fixture.layer, 1),
+        elem(fixture.layer, 8),
+        elem(fixture.layer, 9),
+        elem(fixture.layer, 10),
+        0,
+        0.7071067811865475,
+        2,
+        10_000.0,
+        1.0e-6
+      )
+
+    last = Nx.squeeze(layer_out, axes: [1])
+    normed = EMLX.Fast.rms_norm(last, fixture.norm, 1.0e-6)
+    ref_logits = Nx.dot(normed, [1], fixture.lm_head, [1])
+    ref_token = Nx.argmax(ref_logits, tie_break: :low)
+
+    {eager_logits, {{eager_k, eager_v}}} =
+      Native.forward_generalized(
+        fixture.hidden,
+        layers,
+        cache,
+        fixture.norm,
+        fixture.lm_head,
+        0,
+        0.7071067811865475,
+        2,
+        10_000.0,
+        1.0e-6
+      )
+
+    {eager_token, {{eager_tk, eager_tv}}} =
+      Native.forward_greedy_generalized(
+        fixture.hidden,
+        layers,
+        cache,
+        fixture.norm,
+        fixture.lm_head,
+        0,
+        0.7071067811865475,
+        2,
+        10_000.0,
+        1.0e-6
+      )
+
+    assert_close(eager_logits, ref_logits)
+    assert Nx.to_flat_list(eager_token) == Nx.to_flat_list(ref_token)
+    assert_close(eager_k, k1)
+    assert_close(eager_v, v1)
+    assert_close(eager_tk, k1)
+    assert_close(eager_tv, v1)
+
+    compiled_logits =
+      Nx.Defn.jit(&compiled_forward_generalized/6, compiler: EMLX).(
+        fixture.hidden,
+        fixture.layer,
+        fixture.k_cache,
+        fixture.v_cache,
+        fixture.norm,
+        fixture.lm_head
+      )
+
+    compiled_token =
+      Nx.Defn.jit(&compiled_forward_greedy_generalized/6, compiler: EMLX).(
+        fixture.hidden,
+        fixture.layer,
+        fixture.k_cache,
+        fixture.v_cache,
+        fixture.norm,
+        fixture.lm_head
+      )
+
+    {clogits, {{ck, cv}}} = compiled_logits
+    {ctoken, {{ctk, ctv}}} = compiled_token
+    assert_close(clogits, eager_logits)
+    assert Nx.to_flat_list(ctoken) == Nx.to_flat_list(eager_token)
+    assert_close(ck, eager_k)
+    assert_close(cv, eager_v)
+    assert_close(ctk, eager_tk)
+    assert_close(ctv, eager_tv)
+  end
+
+  test "prepared generalized plan uses packed refs for eager chunk calls" do
+    fixture = dense_forward_fixture()
+
+    plan =
+      Native.prepare_generalized_chunk(
+        [fixture.layer],
+        fixture.lm_head,
+        fixture.embed,
+        fixture.norm
+      )
+
+    assert match?({:qwen3_generalized_chunk, [_], _, _, %{device: :gpu}}, plan)
+
+    {tokens, _cache} =
+      Native.forward_greedy_chunk_generalized(
+        fixture.input_ids,
+        fixture.embed,
+        plan,
+        [{fixture.k_cache, fixture.v_cache}],
+        fixture.norm,
+        fixture.lm_head,
+        0,
+        1,
+        0.7071067811865475,
+        2,
+        10_000.0,
+        1.0e-6
+      )
+
+    assert Nx.shape(tokens) == {1}
   end
 
   test "internal tensor offsets are safely clamped and validated" do
@@ -582,6 +742,17 @@ defmodule EMLXAxon.Qwen3NativePluginTest do
         lm_head: quantized_projection({32, 32}, 118, :f16),
         config: %{dense.config | dense_layers?: false}
     }
+  end
+
+  defp assert_generalized_plan(%Model.State{
+         native: %{
+           generalized_chunk: {:qwen3_generalized_chunk, [_layer], _head, descriptors, packed}
+         }
+       }) do
+    assert descriptors != []
+    assert is_map(packed)
+    assert is_list(packed.forward_descriptors)
+    assert packed.vocab_size > 0
   end
 
   defp assert_generalized_plan(%Model.State{

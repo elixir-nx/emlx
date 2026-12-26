@@ -155,7 +155,7 @@ defmodule EMLXAxon.Llama.Native do
 
       unsupported_gradient(fused, tensors, callback)
     else
-      operation_callback(List.to_tuple(tensors),
+      operation_callback(tensors,
         callback: callback,
         attrs: attrs,
         templates: flat_templates
@@ -164,22 +164,38 @@ defmodule EMLXAxon.Llama.Native do
   end
 
   defp flat_multi_operation(callback, tensors, attrs, templates) do
-    multi_operation(callback, tensors, attrs, List.to_tuple(templates))
-    |> Tuple.to_list()
+    if Plugin.traced?(tensors) do
+      multi_operation(callback, tensors, attrs, List.to_tuple(templates))
+      |> Tuple.to_list()
+    else
+      operation_callback(tensors,
+        callback: callback,
+        attrs: attrs,
+        templates: templates,
+        composite: :list
+      )
+    end
   end
 
   @doc false
-  def operation_callback(operands, opts) do
+  def operation_callback(operands, opts) when is_tuple(operands) do
+    operation_callback(Tuple.to_list(operands), opts)
+  end
+
+  def operation_callback(operands, opts) when is_list(operands) do
     outputs =
       Plugin.call(
         "llama",
         opts[:callback],
-        Tuple.to_list(operands),
+        operands,
         opts[:attrs],
         opts[:templates]
       )
 
-    List.to_tuple(outputs)
+    case opts[:composite] do
+      :list -> outputs
+      _other -> List.to_tuple(outputs)
+    end
   end
 
   defp unsupported_gradient(value, tensors, callback) do

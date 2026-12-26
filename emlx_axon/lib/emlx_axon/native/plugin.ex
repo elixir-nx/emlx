@@ -44,6 +44,23 @@ defmodule EMLXAxon.Native.Plugin do
       raise ArgumentError, "plugin operands must use one EMLX device"
     end
 
+    call_refs(
+      plugin,
+      callback,
+      device,
+      Enum.map(backend_refs, &elem(&1, 1)),
+      encode_attrs(callback_attrs),
+      flatten_templates(output_templates)
+    )
+  end
+
+  # Eager dispatch with pre-resolved device refs and already-encoded attrs.
+  # Skips from_nx, device re-checks, attr re-encoding, and composite template
+  # flattening. Traced/defn paths must keep using call/5 + metadata/7.
+  @doc false
+  def call_refs(plugin, callback, device, refs, encoded_attrs, flat_templates)
+      when is_atom(device) and is_list(refs) and is_list(encoded_attrs) and
+             is_list(flat_templates) do
     {worker, effective_device} = EMLX.resolve_worker(device)
 
     refs =
@@ -51,29 +68,31 @@ defmodule EMLXAxon.Native.Plugin do
         worker,
         plugin,
         callback,
-        Enum.map(backend_refs, &elem(&1, 1)),
-        encode_attrs(callback_attrs),
+        refs,
+        encoded_attrs,
         effective_device
       )
       |> EMLX.unwrap!()
       |> EMLX.await_worker()
 
-    templates =
-      if is_list(output_templates) do
-        Enum.flat_map(output_templates, &Nx.Defn.Composite.flatten_list([&1]))
-      else
-        Nx.Defn.Composite.flatten_list([output_templates])
-      end
-
-    if length(refs) != length(templates) do
+    if length(refs) != length(flat_templates) do
       raise EMLX.NIFError,
             "plugin callback #{plugin}/#{callback} returned #{length(refs)} outputs, " <>
-              "expected #{length(templates)}"
+              "expected #{length(flat_templates)}"
     end
 
-    Enum.zip_with(refs, templates, fn ref, template ->
+    Enum.zip_with(refs, flat_templates, fn ref, template ->
       EMLX.Backend.to_nx({effective_device, ref}, template)
     end)
+  end
+
+  @doc false
+  def flatten_templates(output_templates) when is_list(output_templates) do
+    Enum.flat_map(output_templates, &Nx.Defn.Composite.flatten_list([&1]))
+  end
+
+  def flatten_templates(output_templates) do
+    Nx.Defn.Composite.flatten_list([output_templates])
   end
 
   # Floats ride the int64 attr channel as IEEE-754 bit patterns. Integers are
